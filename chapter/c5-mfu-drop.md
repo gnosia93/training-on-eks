@@ -75,7 +75,7 @@ Perfetto UI (ui.perfetto.dev) 에서 트레이스 파일을 분석한다.
 * NCCL 환경 변수 및 토폴로지 확인:
   * NCCL_DEBUG=INFO를 켜고 로그에서 예상한 고속 네트워크(예: InfiniBand) 대신 느린 소켓(TCP/IP)으로 폴백(Fallback)되지 않았는지 확인.
 
-## 3. 스트래글러(Straggler) 노드 및 하드웨어 이상 탐지 ##
+## 3. 스트래글러(Straggler) 노드 및 하드웨어 이상 탐지(Hardware Fault Detection) ##
 
 * slurm
 ```
