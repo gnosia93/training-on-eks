@@ -5,8 +5,9 @@
 ## 1. 프로파일러로 병목 구간 시각화 ##
 
 전체 학습 스텝 시간 중 연산(Compute), 통신(Communication), 유휴(Idle) 시간의 비율을 먼저 파악해야 한다.
-PyTorch Profiler(torch.profiler)나 NVIDIA Nsight Systems(nsys)를 사용해 2~3 스텝만 짧게 캡처한다. nsys 의 경우 
+PyTorch Profiler(torch.profiler)나 NVIDIA Nsight Systems(nsys)를 사용해 2~3 스텝만 짧게 캡처한다. nsys 의 경우 CPU 백그라운드 스레드, InfiniBand NIC 하드웨어 데이터 까지 제공해 준다. 
 
+### 1. 프로파일러 설정 ###
 ```
 import os
 import torch
@@ -60,6 +61,9 @@ with profile(
             break
 
 ```
+
+### 2. 트레이스 파일 분석 ###
+* Perfetto UI (ui.perfetto.dev)
 
 
 ## 2. 노드 간(Inter-node) 통신 병목 및 네트워크 점검 ##
