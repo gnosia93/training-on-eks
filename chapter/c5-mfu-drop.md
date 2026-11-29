@@ -4,11 +4,63 @@
 
 ## 1. 프로파일러로 병목 구간 시각화 ##
 
-전체 학습 스텝 시간 중 연산(Compute), 통신(Communication), 유휴(Idle) 시간의 비율을 먼저 파악해야 합니다.
-• 도구 활용: PyTorch Profiler(torch.profiler)나 NVIDIA Nsight Systems(nsys)를 사용해 2~3 스텝만 짧게 캡처합니다. (전체 실행 시 오버헤드 및 로그 용량 폭증 방지)
-• 체크 포인트:
-	• 타임라인에서 GPU 연산 스트림(Compute Stream)이 비어 있고 NCCL 커널(ncclKernel_AllReduce, AllGather 등)이 길게 늘어진 구간이 있는지 확인합니다.
-	• 통신과 연산이 겹쳐지지 않고(No Overlap) 순차적으로 실행되고 있는지 확인합니다.
+전체 학습 스텝 시간 중 연산(Compute), 통신(Communication), 유휴(Idle) 시간의 비율을 먼저 파악해야 한다.
+PyTorch Profiler(torch.profiler)나 NVIDIA Nsight Systems(nsys)를 사용해 2~3 스텝만 짧게 캡처한다. nsys 의 경우 
+
+```
+import os
+import torch
+import torch.distributed as dist
+from torch.profiler import profile, record_function, ProfilerActivity, schedule
+
+rank = dist.get_rank() if dist.is_initialized() else 0
+
+# 1. 프로파일러 스케줄 설정 (초기 웜업 구간 건너뛰고 2스텝만 기록)
+prof_schedule = schedule(
+    wait=2,    # 처음 2스텝: 무시
+    warmup=2,  # 다음 2스텝: 프로파일러 예열
+    active=2,  # 그다음 2스텝: 실제 데이터 기록
+    repeat=1   # 1회만 수행 후 자동 종료
+)
+
+# 2. on_trace_ready 콜백 함수: active=2 스텝이 끝나면 자동 호출됨
+def trace_handler(p):
+    # 256개 모두 기록하되, 디스크 I/O 병목 방지를 위해 Rank 0만 파일로 저장
+    # (스트래글러 비교가 필요하면 `if rank in [0, 127]:` 처럼 여러 개 지정 가능)
+    if rank == 0:
+        os.makedirs("./profiler_logs", exist_ok=True)
+        output_path = f"./profiler_logs/trace_rank{rank}.json"
+        p.export_chrome_trace(output_path)
+        print(f"[Rank {rank}] Trace saved to {output_path}")
+
+# 3. 모든 Rank에서 동일하게 프로파일러 실행 (오버헤드 동기화로 정확한 통신 시간 측정)
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    schedule=prof_schedule,
+    on_trace_ready=trace_handler, # 여기에 콜백 함수 연결
+    record_shapes=True,
+    profile_memory=False,
+    with_stack=False
+) as prof:
+    for step, batch in enumerate(dataloader):
+        with record_function("Forward"):
+            loss = model(batch)
+
+        with record_function("Backward"):
+            loss.backward()
+
+        with record_function("Optimizer_Step"):
+            optimizer.step()
+            optimizer.zero_grad()
+
+        # 모든 Rank에서 매 스텝마다 호출 (총 6스텝째에 trace_handler가 자동 실행됨)
+        prof.step()
+        
+        if step >= 5:
+            break
+
+```
+
 
 ## 2. 노드 간(Inter-node) 통신 병목 및 네트워크 점검 ##
 
