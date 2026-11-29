@@ -108,7 +108,8 @@ kubectl get pods -l app=train -o name | xargs -P 32 -I {} sh -c \
    * 256개 프로세스가 동시에 스토리지(S3, NFS, Lustre 등)에 접근하면서 I/O 병목이 생길 수 있다.
    * 프로파일러에서 스텝 시작 전 DataLoader 대기 시간이 길다면 num_workers, prefetch_factor를 조정하거나 로컬 NVMe 캐싱을 고려.
 
-* 동기화(Sync) 코드 제거: 학습 루프 내에 torch.cuda.synchronize(), 로깅을 위한 불필요한 .item() 호출, 혹은 잦은 분산 체크포인트 저장이 섞여 있는지 확인
+* 동기화(Sync) 코드 제거:
+   * 학습 루프 내에 torch.cuda.synchronize(), 로깅을 위한 불필요한 .item() 호출, 혹은 잦은 분산 체크포인트 저장이 섞여 있는지 확인
 
 
 
