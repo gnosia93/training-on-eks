@@ -69,11 +69,9 @@ Perfetto UI (ui.perfetto.dev) 에서 트레이스 파일을 분석한다.
 
 ## 2. 노드 간(Inter-node) 통신 병목 및 네트워크 점검 ##
 
-8 GPU(단일 노드)에서 256 GPU(32 노드)로 늘어나면 NVLink가 아닌 InfiniBand(IB)나 RoCE 같은 노드 간 네트워크가 주 병목이 됩니다.
-• NCCL Tests 실행: 학습 코드 외부에서 nccl-tests(all_reduce_perf, all_to_all_perf)를 256 GPU 전체에 돌려 스펙 대비 실제 버스 대역폭(Bus Bandwidth)이 나오는지 확인합니다.
-• NCCL 환경 변수 및 토폴로지 확인:
-	• NCCL_DEBUG=INFO를 켜고 로그에서 예상한 고속 네트워크(예: InfiniBand) 대신 느린 소켓(TCP/IP)으로 폴백(Fallback)되지 않았는지 확인합니다.
-	• NCCL_IB_HCA, NCCL_NET_GDR_LEVEL(GPUDirect RDMA 활성화 여부) 설정이 클러스터 환경에 맞게 잡혀 있는지 점검합니다.
+* NCCL Tests 실행: 학습 코드 외부에서 nccl-tests(all_reduce_perf, all_to_all_perf)를 256 GPU 전체에 돌려 스펙 대비 실제 버스 대역폭(Bus Bandwidth)이 나오는지 확인.
+* NCCL 환경 변수 및 토폴로지 확인:
+  * NCCL_DEBUG=INFO를 켜고 로그에서 예상한 고속 네트워크(예: InfiniBand) 대신 느린 소켓(TCP/IP)으로 폴백(Fallback)되지 않았는지 확인.
 
 ## 3. 스트래글러(Straggler) 노드 및 하드웨어 이상 탐지 ##
 
