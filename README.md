@@ -22,7 +22,6 @@
    * [훈련 로그 수집](https://github.com/gnosia93/training-on-eks/blob/main/chapter/c5-log-monitoring.md)
    * [GPU / 네트워크 / 노드 스로틀링 식별](https://github.com/gnosia93/training-on-eks/blob/main/chapter/c8-detect-perf-drop.md)
    * [MFU Degradation (Low MFU / Drop in MFU)](https://github.com/gnosia93/training-on-eks/blob/main/chapter/c5-mfu-drop.md)
-   * [DCGM DeepDive](https://github.com/gnosia93/training-on-eks/blob/main/chapter/deepdive/d1.dcgm-deepdive.md)
        
 * [C6. FSDP로 LLM 훈련하기 (싱글노드 멀티 GPU)](https://github.com/gnosia93/training-on-eks/blob/main/chapter/c6-fsdp.md)    
 
