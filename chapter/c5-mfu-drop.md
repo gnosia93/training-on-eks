@@ -1,3 +1,5 @@
+![](https://github.com/gnosia93/training-on-eks/blob/main/chapter/images/mfu-drop-debug.jpg)
+
 ### 1. 데이터 공급 병목 (Data Ingestion Pipeline) ###
 GPU가 연산을 끝냈는데 다음 데이터가 준비되지 않아 노는 현상입니다.
 * 발생 원인: 느린 스토리지(Lustre 메타데이터 부하), CPU 코어 부족, 공유 메모리(shm) 부족, 네트워크 스토리지 대역폭 포화.
