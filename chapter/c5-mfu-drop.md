@@ -64,7 +64,7 @@ with profile(
 
 ### 1-2. 트레이스 파일 분석 ###
 Perfetto UI (ui.perfetto.dev) 에서 트레이스 파일을 분석한다. 
-
+![](https://github.com/gnosia93/training-on-eks/blob/main/chapter/images/perfetto-dev.jpg)
 
 
 ## 2. 노드 간(Inter-node) 통신 병목 및 네트워크 점검 ##
