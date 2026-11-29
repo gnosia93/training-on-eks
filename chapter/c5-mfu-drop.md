@@ -1,6 +1,6 @@
+MFU(Model FLOPs Utilization)는 GPU가 이론적으로 낼 수 있는 최대 연산 성능(Peak FLOPs) 대비, 실제 AI 모델 학습에 순수하게 사용된 연산량의 비율(%)을 뜻한다.
+
 ![](https://github.com/gnosia93/training-on-eks/blob/main/chapter/images/mfu-drop-debug.jpg)
-
-
 
 ## 1. 프로파일러로 병목 구간 시각화 ##
 
