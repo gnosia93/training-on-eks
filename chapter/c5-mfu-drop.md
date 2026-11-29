@@ -75,9 +75,10 @@ Perfetto UI (ui.perfetto.dev) 에서 트레이스 파일을 분석한다.
 
 ## 3. 스트래글러(Straggler) 노드 및 하드웨어 이상 탐지 ##
 
-분산 학습에서는 단 1개의 느린 GPU가 나머지 255개 GPU를 대기시킵니다.
-• 노드별 스텝 타임 로깅: Rank 0뿐만 아니라 각 노드(또는 모든 Rank)의 iteration 시간을 로깅하여 유독 느린 노드를 찾습니다.
-• 하드웨어/온도 스로틀링 확인: nvidia-smi -q -d PERFORMANCE 또는 dcgmi diag를 통해 특정 GPU의 클럭 저하, 온도 과열, ECC 메모리 에러, PCIe 링크 속도 저하(x16 대신 x8로 동작 등)를 확인합니다.
+* 노드별 스텝 타임 로깅: Rank 0뿐만 아니라 각 노드(또는 모든 Rank)의 iteration 시간을 로깅하여 유독 느린 노드를 찾는다.
+  
+* 하드웨어/온도 스로틀링 확인:
+  * nvidia-smi -q -d PERFORMANCE 또는 dcgmi diag를 통해 특정 GPU의 클럭 저하, 온도 과열, ECC 메모리 에러, PCIe 링크 속도 저하(x16 대신 x8로 동작 등)를 확인.
 
 ## 4. 병렬화(Parallelism) 및 배치 크기 재조정 ##
 
