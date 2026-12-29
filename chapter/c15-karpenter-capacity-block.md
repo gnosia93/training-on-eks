@@ -112,6 +112,16 @@ SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 �
    ```
 4. **블록 종료 시각에 맞춘 잡 일정 관리:** 블록이 끝날 무렵 잡이 중간에 잘리지 않게 스케줄링 단계에서 조절하는 것이 가장 안전합니다(예: Kueue로 잡 시작 시각 제한, 종료 직전에는 새 잡을 제출하지 않기).
 
+#### 체크리스트 ####
+- [ ] **주기적 체크포인트:** N step / N분마다 저장합니다. SIGTERM 핸들러는 보조입니다.
+- [ ] **SIGTERM이 PID 1까지 전달되는지:** SIGTERM은 컨테이너의 PID 1에만 갑니다. `sh -c "python train.py"`처럼 셸로 감싸면 Python이 신호를 받지 못할 수 있습니다. `exec`로 실행하거나, `tini`를 쓰거나, `torchrun`을 PID 1로 직접 실행하세요(`torchrun`은 받은 신호를 워커에 전달합니다).
+- [ ] **노드 밖 스토리지에 저장:** 로컬 NVMe(`instanceStorePolicy: RAID0`)와 `emptyDir`는 노드가 회수될 때 같이 사라집니다. FSx for Lustre, S3, EFS 등에 저장하세요.
+- [ ] **저장 시간 측정:** 저장이 10분 안에 끝나는지 미리 재 봅니다. 오래 걸리면 PyTorch DCP(Distributed Checkpoint)로 병렬 저장하거나 비동기 저장을 고려합니다.
+- [ ] **`terminationGracePeriodSeconds`:** 저장 시간보다 길게, 10분보다는 짧게 설정합니다.
+- [ ] **자동 재개:** 학습 코드는 시작할 때 최신 체크포인트를 불러와야 합니다. 잡 쪽에도 재시작 설정이 있어야 합니다(TrainJob / PyTorchJob restart policy, Kueue requeue). 블록이 끝난 뒤 이어서 돌릴 다음 블록이나 대체 용량(온디맨드 NodePool)도 준비해 둡니다.
+- [ ] **PDB가 drain을 막지 않는지:** `minAvailable: 100%` 같은 PodDisruptionBudget은 drain을 막을 수 있습니다. 그래도 EC2는 정해진 시각에 인스턴스를 회수하므로, 그때는 SIGTERM 없이 바로 종료되어 저장할 기회가 없습니다.
+- [ ] **미리 테스트:** `kubectl drain <node>`로 실제와 같은 상황을 만들어, 신호 전달 → 저장 → 재개까지 처음부터 끝까지 확인합니다.
+
 ### 1.5 비교 ###
 
 | 비교 항목 | Managed Node Group (MNG) | Karpenter |
