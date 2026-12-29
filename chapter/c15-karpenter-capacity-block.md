@@ -13,6 +13,23 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 > | Static NodePool 한도 도달 시 선삭제 후 교체 | `TerminateFirstDrift`, `TerminateFirstRepair` | v1.15 | Alpha(false) |
 > | 실행 중인 온디맨드 노드를 ODCR로 편입 | `ReservedCapacityMigration` (AWS gate) | v1.16 | Alpha(false) |
 
+### Feature Gate와 성숙도 단계 ###
+**Feature gate**는 새 기능을 켜고 끄는 스위치입니다. 아직 충분히 검증되지 않은 기능은 코드에 들어 있어도 기본으로 꺼져 있고, 사용자가 직접 켜야 동작합니다. self-managed Karpenter에서는 Helm 값으로 켜며, 컨트롤러의 `FEATURE_GATES` 환경변수에 반영됩니다(AWS 전용 gate는 `AWS_FEATURE_GATES`).
+
+```bash
+--set "settings.featureGates.staticCapacity=true"
+```
+
+| 단계 | 기본값 | 의미 | 운영 환경 사용 |
+|---|---|---|---|
+| **Alpha** | 꺼짐 | 실험 기능. 다음 버전에서 동작이나 설정 방식이 바뀌거나 아예 빠질 수 있음 | 스테이징에서 먼저 검증한 뒤 신중하게 |
+| **Beta** | 보통 켜짐 | 충분히 검증됨. 세부 동작은 바뀔 수 있음 | 대체로 괜찮음 |
+| **Stable (GA)** | 항상 켜짐 | 정식 기능. gate 자체가 없어짐 (예: Drift는 v1에서 Stable) | 사용 |
+
+* 위 표 기준으로, v1.6 이상에서는 `ReservedCapacity`가 기본으로 켜져 있어 ODCR / Capacity Block을 바로 쓸 수 있습니다. 나머지 Alpha 기능은 직접 켜야 합니다.
+* Alpha 기능을 쓰고 있다면 Karpenter를 업그레이드하기 전에 릴리스 노트에서 변경 사항을 확인하세요.
+* EKS Auto Mode는 AWS가 Karpenter를 관리하므로 사용자가 gate를 직접 조정하지 않습니다. Static NodePool처럼 gate 없이 바로 쓸 수 있는 기능도 있습니다.
+
 ## 1. MNG 대신 Karpenter를 쓰는 이유 ##
 
 ### 1.1 특정 예약 지정과 우선순위 제어 ###
