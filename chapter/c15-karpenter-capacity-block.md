@@ -3,8 +3,15 @@
 EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 확보한 GPU 용량을 쓸 때, Managed Node Group(MNG) 대신 Karpenter를 쓰는 이유와 예약 노드가 자동으로 내려가지 않게 설정하는 방법을 정리합니다.
 
 > [!NOTE]
-> * Karpenter의 Capacity Reservation 지원(`karpenter.sh/capacity-type: reserved`)은 **v1.3** 에서 `ReservedCapacity` feature gate(alpha)로 도입되었습니다. 사용하는 버전에서 feature gate 기본값을 꼭 확인하세요.
-> * Capacity Blocks for ML 지원은 그 이후 버전에서 추가되었습니다. 사용 전에 [Karpenter 공식 문서](https://karpenter.sh/docs/tasks/odcrs/)에서 버전별 지원 범위를 확인하세요.
+> 이 문서는 **Karpenter v1.16.0** (2026-12-24 릴리스, 작성 시점 최신) 기준입니다. 기능별 도입 버전과 feature gate는 아래와 같습니다.
+>
+> | 기능 | Feature Gate | 도입 버전 | 현재 단계 / 기본값 |
+> |---|---|---|---|
+> | ODCR 지원 (`capacity-type: reserved`) | `ReservedCapacity` | v1.3 | v1.3~v1.5 Alpha(false), v1.6부터 Beta(**true**) |
+> | Capacity Blocks for ML | `ReservedCapacity` | v1.6 | Beta(true) |
+> | Static NodePool (`spec.replicas`) | `StaticCapacity` | v1.8 | Alpha(**false**) |
+> | Static NodePool 한도 도달 시 선삭제 후 교체 | `TerminateFirstDrift`, `TerminateFirstRepair` | v1.15 | Alpha(false) |
+> | 실행 중인 온디맨드 노드를 ODCR로 편입 | `ReservedCapacityMigration` (AWS gate) | v1.16 | Alpha(false) |
 
 ## 1. MNG 대신 Karpenter를 쓰는 이유 ##
 
@@ -15,6 +22,11 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 ### 1.2 예약 소진 시 Fallback ###
 * **Karpenter:** 예약 슬롯이 모두 차면 같은 NodePool 안에서(또는 weight가 낮은 다른 NodePool로) 온디맨드나 Spot 인스턴스를 바로 띄웁니다. 그래서 Pending 파드가 오래 기다리지 않습니다.
 * **MNG:** 노드 그룹 단위로 인스턴스 타입과 서브넷(AZ)이 고정됩니다. 예약 용량이 다 차면 다른 AZ나 다른 인스턴스 타입으로 넘어가기 어렵습니다.
+* **반대 방향 (온디맨드 → 예약 편입):** v1.16부터 AWS feature gate `ReservedCapacityMigration`(Alpha)을 켜면, 온디맨드 노드가 돌고 있는 상태에서 새 ODCR을 만들었을 때 Karpenter가 그 노드를 **교체 없이** 예약으로 옮깁니다. 파드와 노드는 재시작되지 않습니다.
+  * `ReservedCapacity` gate도 켜져 있어야 동작합니다.
+  * 컨트롤러 IAM 역할에 `ec2:ModifyInstanceCapacityReservationAttributes` 권한이 필요합니다.
+  * 옮겨진 노드에는 `karpenter.sh/capacity-type: reserved` 라벨이 붙고, 되돌릴 수 없습니다.
+  * 대상은 일반(default) ODCR뿐이고, Capacity Block은 편입 대상이 아닙니다.
 
 ### 1.3 비용을 고려한 Consolidation ###
 * ODCR은 인스턴스를 띄우지 않아도 예약 기간 동안 요금이 나갑니다. 그래서 예약을 넘어서 띄운 온디맨드 노드를 줄이는 것이 비용 절감의 핵심입니다.
@@ -23,7 +35,7 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 ### 1.4 Capacity Blocks for ML ###
 * Capacity Block은 open 매칭이 안 되는 **targeted 예약**이라서 예약 ID를 반드시 지정해야 합니다.
 * Karpenter에서는 `capacityReservationSelectorTerms`에 여러 Capacity Block을 태그나 ID로 묶어서 NodePool 하나로 관리할 수 있습니다.
-* Capacity Block은 종료 시각이 되면 인스턴스가 회수됩니다. Karpenter는 종료 전에 노드를 drain하므로, 학습 잡은 그 전에 체크포인트를 저장하도록 구성해야 합니다.
+* Capacity Block은 종료 시각이 정해져 있고, 끝나도 온디맨드로 전환되지 않습니다. EC2는 종료 **30분 전**(UltraServer는 60분 전)부터 인스턴스를 회수합니다. Karpenter는 그보다 **10분 먼저** 노드 drain을 시작하므로, 실제로는 종료 약 40분 전(UltraServer는 70분 전)부터 파드가 빠집니다. 학습 잡은 그 전에 체크포인트를 저장하도록 구성해야 합니다.
 
 ### 1.5 비교 ###
 
@@ -103,7 +115,84 @@ spec:
 > * Karpenter는 **Pending 파드가 생겨야** 노드를 띄웁니다. 위 설정은 "한 번 뜬 노드를 유지"하는 것이고, 파드가 없을 때 노드를 미리 띄워두지는 않습니다.
 
 ### 2.4 방법 C - Static NodePool (replicas) ###
-최신 Karpenter에는 NodePool에 `spec.replicas`를 지정하는 Static NodePool 기능이 있습니다(feature gate 필요). 이 기능을 쓰면 파드가 있든 없든 지정한 수만큼 노드를 유지합니다. 확보한 예약 슬롯 수만큼 `replicas`를 맞추면 노드를 미리 띄워두고 계속 유지할 수 있습니다. 지원 버전과 feature gate 이름은 사용하는 Karpenter 버전의 문서에서 확인하세요.
+방법 A, B는 "한 번 뜬 노드를 유지"할 뿐이고, 노드를 띄우려면 Pending 파드가 있어야 합니다. 반면 Static NodePool은 NodePool에 `spec.replicas: N`을 지정해서 **파드가 없어도 N개 노드를 항상 유지**합니다. 이미 요금을 내고 있는 예약 슬롯을 미리 채워두면 학습 잡을 제출하자마자 바로 스케줄링할 수 있습니다.
+
+* **도입:** v1.8 (Alpha, `StaticCapacity` feature gate, 기본값 `false`)
+* **EKS Auto Mode:** feature gate 없이 기본 지원합니다.
+
+#### Feature Gate 활성화 (self-managed Karpenter) ####
+```bash
+helm upgrade karpenter oci://public.ecr.aws/karpenter/karpenter \
+  --namespace kube-system \
+  --set "settings.featureGates.staticCapacity=true" \
+  --reuse-values
+```
+`--namespace`는 Karpenter를 설치한 네임스페이스에 맞추세요. 적용되었는지는 deployment의 `FEATURE_GATES` 환경변수에 `StaticCapacity=true`가 있는지로 확인합니다.
+```bash
+kubectl -n kube-system get deploy karpenter \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FEATURE_GATES")].value}'
+```
+
+#### 예약 용량용 Static NodePool 예시 ####
+p5.48xlarge 4대짜리 ODCR(또는 Capacity Block)이 `us-east-1a`에 있다고 가정합니다. 2.1의 `odcr-gpu` EC2NodeClass를 그대로 씁니다.
+
+```yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: odcr-static
+spec:
+  replicas: 4                           # 예약 슬롯 수와 맞춤
+  limits:
+    nodes: 4                            # static NodePool은 limits에 nodes만 허용
+  disruption:
+    consolidateAfter: Never             # 필수 필드 (static NodePool은 consolidation 대상이 아님)
+    budgets:
+      - nodes: "1"                      # drift 교체 시 한 번에 1대씩
+  template:
+    spec:
+      expireAfter: Never                # 만료로 인한 노드 교체 방지
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: odcr-gpu
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["reserved"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["p5.48xlarge"]       # 예약과 같은 인스턴스 타입
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: ["us-east-1a"]        # 예약과 같은 AZ
+      taints:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+```
+
+스케일 조정은 `kubectl scale`로 합니다.
+```bash
+kubectl scale nodepool odcr-static --replicas=2
+kubectl get nodepool odcr-static -o jsonpath='{.status.nodes}'   # 현재 노드 수
+```
+
+#### 제약 사항 ####
+* `replicas`는 **한 번 설정하면 제거할 수 없습니다.** static과 dynamic 모드는 서로 바꿀 수 없고, 기존 dynamic NodePool에 `replicas`를 추가할 수도 없습니다. 새 NodePool을 만들어야 합니다.
+* `limits`에는 `nodes`만 쓸 수 있습니다(cpu, memory, GPU 한도는 쓸 수 없음).
+* `weight`를 설정할 수 없습니다. 그래서 3장의 weight 기반 Fallback 구성에서 static NodePool은 weight 경쟁에 참여하지 않습니다. 그냥 항상 떠 있는 노드 풀로 생각하면 됩니다.
+* Consolidation 대상이 아닙니다. `kubectl scale`로 줄일 때는 노드 disruption budget을 무시하지만 **PodDisruptionBudget은 지킵니다.**
+* AZ 분산을 자동으로 해주지 않습니다. 여러 AZ에 예약이 있으면 AZ마다 static NodePool을 하나씩 만듭니다.
+* `requirements`는 NodeClaim을 만들 때마다 평가됩니다. 그래서 여러 인스턴스 타입을 허용하면 같은 NodePool 안에서도 노드마다 타입이 다를 수 있습니다.
+
+#### 예약 용량에서 주의할 점: drift / 장애 노드 교체 ####
+Karpenter는 drift나 장애(unhealthy) 노드를 교체할 때 **새 노드를 먼저 띄우고** 나서 기존 노드를 지웁니다. 교체하는 동안에는 기존 노드와 새 노드가 둘 다 `limits.nodes`에 포함됩니다.
+
+* 일반 온디맨드라면 `limits.nodes`를 `replicas`보다 크게 잡아서 여유를 두면 됩니다.
+* 그런데 **예약 슬롯이 모두 차 있으면** 여유를 둬도 새 노드를 띄울 자리가 없어서 교체가 진행되지 않습니다. 위 예시처럼 4대 예약에 `replicas: 4`이면 AMI 업데이트로 drift가 생겨도 교체가 멈춰 있게 됩니다.
+* v1.15부터 `TerminateFirstDrift` / `TerminateFirstRepair` gate(Alpha)를 켜면, 한도에 도달했을 때 **기존 노드를 먼저 지우고** 새 노드를 띄웁니다. 그래서 꽉 찬 예약에서도 교체할 수 있습니다. 교체 중에는 그 노드의 용량이 잠시 줄어들기 때문에, 학습 잡이 돌고 있지 않을 때 진행하는 것이 안전합니다.
+* 만료(`expireAfter`)된 노드는 교체 노드를 미리 띄우지 않고 바로 종료한 뒤 `replicas`만큼 다시 채웁니다. 예약 노드는 `expireAfter: Never`로 두는 것을 권장합니다.
+* Capacity Block은 종료 시각이 되면 EC2가 회수하므로 static NodePool이라도 노드가 사라집니다. 블록이 끝난 뒤 Karpenter가 `replicas`를 다시 채우려고 시도할 때 남은 예약이 없으면 노드를 띄우지 못합니다. 블록이 끝나면 `replicas`를 0으로 줄이거나 NodePool을 삭제하세요.
 
 ## 3. 운영 팁 - weight 기반 Fallback ##
 
@@ -116,4 +205,8 @@ spec:
 ## 레퍼런스 ##
 * [Karpenter - Utilizing On-Demand Capacity Reservations and Capacity Blocks](https://karpenter.sh/docs/tasks/odcrs/)
 * [Karpenter - Disruption](https://karpenter.sh/docs/concepts/disruption/)
+* [Karpenter - NodePools (Static NodePool)](https://karpenter.sh/docs/concepts/nodepools/)
+* [Karpenter - Settings (Feature Gates)](https://karpenter.sh/docs/reference/settings/)
+* [Karpenter Blueprints - Static NodePool](https://aws-samples.github.io/karpenter-blueprints/blueprints/static-nodepool/)
+* [Karpenter Releases](https://github.com/aws/karpenter-provider-aws/releases)
 * [AWS - Capacity Blocks for ML](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html)
