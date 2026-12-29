@@ -41,7 +41,24 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 * **MNG:** 노드 그룹 단위로 인스턴스 타입과 서브넷(AZ)이 고정됩니다. 예약 용량이 다 차면 다른 AZ나 다른 인스턴스 타입으로 넘어가기 어렵습니다.
 * **반대 방향 (온디맨드 → 예약 편입):** v1.16부터 AWS feature gate `ReservedCapacityMigration`(Alpha)을 켜면, 온디맨드 노드가 돌고 있는 상태에서 새 ODCR을 만들었을 때 Karpenter가 그 노드를 **교체 없이** 예약으로 옮깁니다. 파드와 노드는 재시작되지 않습니다.
   * `ReservedCapacity` gate도 켜져 있어야 동작합니다.
-  * 컨트롤러 IAM 역할에 `ec2:ModifyInstanceCapacityReservationAttributes` 권한이 필요합니다.
+  * **Karpenter 컨트롤러(파드)의 IAM 역할**에 `ec2:ModifyInstanceCapacityReservationAttributes` 권한이 필요합니다. 이 API는 Karpenter 파드가 직접 호출합니다. 그래서 EC2NodeClass `spec.role`에 적는 **노드 역할**(`KarpenterNodeRole-*`)이 아니라, IRSA나 EKS Pod Identity로 Karpenter ServiceAccount에 연결된 **컨트롤러 역할**(`KarpenterControllerRole-*`)에 추가해야 합니다.
+    ```bash
+    # IRSA: ServiceAccount에 연결된 역할 ARN 확인 (네임스페이스는 설치 위치에 맞춤)
+    kubectl -n kube-system get sa karpenter \
+      -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}'
+
+    # EKS Pod Identity
+    aws eks list-pod-identity-associations --cluster-name <클러스터명> \
+      --namespace kube-system --service-account karpenter
+    ```
+    ```json
+    {
+      "Effect": "Allow",
+      "Action": "ec2:ModifyInstanceCapacityReservationAttributes",
+      "Resource": "*"
+    }
+    ```
+    `Resource`는 예시입니다. 운영 환경에서는 태그 조건 등으로 범위를 좁히는 것을 권장합니다.
   * 옮겨진 노드에는 `karpenter.sh/capacity-type: reserved` 라벨이 붙고, 되돌릴 수 없습니다.
   * 대상은 일반(default) ODCR뿐이고, Capacity Block은 편입 대상이 아닙니다.
 
