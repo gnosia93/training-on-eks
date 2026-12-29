@@ -1,19 +1,20 @@
-# Amazon EKS와 Capacity Blocks for ML로 대규모 분산 트레이닝 손쉽게 하기 - Karpenter 활용 #
+# Amazon EKS와 Capacity Blocks for ML로 대규모 분산 트레이닝 손쉽게 하기 (1편: Karpenter로 예약 용량 운영하기) #
 
-대규모 모델 학습에서는 GPU를 **필요할 때 확실하게 확보하는 것**이 가장 먼저 풀어야 할 문제입니다. p5, p4d 같은 GPU 인스턴스는 온디맨드로 요청해도 `InsufficientInstanceCapacity`로 실패하는 경우가 많아서, 많은 팀이 **On-Demand Capacity Reservation(ODCR)** 이나 **Capacity Blocks for ML**로 용량을 미리 예약해 둡니다.
+> **시리즈**
+> * **1편: Karpenter로 예약 용량 운영하기** (이 글)
+> * [2편: Capacity Block 만료에 대비하는 학습 파이프라인과 플랫폼 비교](eks-capacity-block-part2-expiry-handling.md)
 
-예약을 하면 새로운 고민이 생깁니다. 예약한 용량은 인스턴스를 띄우지 않아도 요금이 나갑니다. 따라서 예약 용량을 **빈틈없이 쓰고**, 예약을 넘는 수요는 **온디맨드나 Spot으로 자연스럽게 넘기고**, 예약 노드가 **자동 축소로 내려가지 않게** 하는 것이 중요합니다.
+대규모 모델 학습에서는 GPU를 **필요할 때 확실하게 확보하는 것**이 가장 먼저 풀어야 할 문제입니다. p5, p4d 같은 GPU 인스턴스는 온디맨드로 요청해도 `InsufficientInstanceCapacity`로 실패하는 경우가 많아서, 많은 팀이 **On-Demand Capacity Reservation(ODCR)** 이나 **Capacity Blocks for ML**로 용량을 미리 예약해 둡니다. 어떤 예약 방식을 고를지는 AWS 기술 블로그의 [분산 학습을 위한 AWS 컴퓨트 선택 가이드 (2편: 초대규모 스케일링과 인스턴스 확보)](https://aws.amazon.com/ko/blogs/tech/aws-compute-distributed-training-guide-massive-scaling/)에 잘 정리되어 있습니다.
 
-이 글에서는 Amazon EKS에서 [Karpenter](https://karpenter.sh/)로 GPU 용량 예약을 운영하는 방법을 정리합니다. 다음 내용을 다룹니다.
+이 글은 그다음 단계를 다룹니다. 예약을 하면 새로운 고민이 생기는데, 예약한 용량은 인스턴스를 띄우지 않아도 요금이 나간다는 점입니다. 그래서 예약 용량을 **빈틈없이 쓰고**, 예약을 넘는 수요는 **온디맨드나 Spot으로 자연스럽게 넘기고**, 예약 노드가 **자동 축소로 내려가지 않게** 해야 합니다. Amazon EKS에서 [Karpenter](https://karpenter.sh/)로 이를 구성하는 방법을 정리합니다.
 
 * Karpenter가 용량 예약을 다루는 방식과 Managed Node Group(MNG)과의 차이
 * 예약 노드가 Consolidation이나 Expiration으로 내려가지 않게 하는 NodePool 구성
 * 파드가 없어도 예약 수량만큼 노드를 띄워 두는 Static NodePool(`spec.replicas`)
-* Capacity Block 종료 시점에 학습 잡을 안전하게 마무리하는 방법
-* 참고: AWS ParallelCluster(Slurm)의 Capacity Block 만료 처리와 알려진 이슈
+* 예약을 넘는 수요를 받는 weight 기반 fallback
 
 > [!NOTE]
-> 이 글은 **Karpenter v1.16.0** (2026-12-24 릴리스) 기준으로 작성했습니다. Alpha 기능은 버전에 따라 동작이 바뀔 수 있으니, 적용 전에 사용하는 버전의 문서를 확인하세요.
+> 이 글은 **Karpenter v1.16.0** (2026-12-24 릴리스) 기준으로 작성했습니다. Static NodePool, terminate-first 교체, ReservedCapacityMigration은 **Alpha** 기능이라 버전에 따라 동작이 바뀔 수 있습니다. 적용 전에 사용하는 버전의 문서를 확인하세요.
 
 ---
 
@@ -214,78 +215,7 @@ Karpenter는 drift나 unhealthy 노드를 교체할 때 **새 노드를 먼저 �
 v1.15에서 추가된 `TerminateFirstDrift` / `TerminateFirstRepair` gate(Alpha)를 켜면, 한도에 도달했을 때 **기존 노드를 먼저 terminate한 뒤** 새 노드를 띄웁니다. 그래서 꽉 찬 예약 안에서도 교체할 수 있습니다. 교체하는 동안 노드 한 대분의 용량이 줄어드니, 학습 잡이 없을 때 진행하는 것이 안전합니다.
 
 ---
-
-## 6. Capacity Block 종료 시점 대응 ##
-
-Capacity Block은 종료 시각이 되면 온디맨드로 전환되지 않고 **EC2가 인스턴스를 terminate**합니다. 시간 순서는 다음과 같습니다.
-
-```
-종료 40분 전  Karpenter가 노드 cordon + drain 시작 (파드마다 Eviction API 호출)
-              ├ PDB가 허용 → SIGTERM → 체크포인트 저장 → 정상 종료
-              └ PDB가 거부 → SIGTERM이 오지 않고 eviction만 재시도
-종료 30분 전  EC2가 인스턴스 terminate 시작 (UltraServer 타입은 60분 전)
-              └ 남아 있던 파드는 인스턴스와 함께 종료
-```
-
-drain은 Karpenter가 **자동으로** 합니다. 하지만 drain은 파드를 내보낼 뿐이고 **학습 상태를 저장해 주지는 않습니다.** 체크포인트는 학습 코드와 잡 설정에서 직접 챙겨야 합니다.
-
-### 체크리스트 ###
-- [ ] **주기적 체크포인트:** N step / N분마다 저장합니다. 가장 기본이고, 시그널 처리가 실패해도 잃는 양을 줄여 줍니다.
-- [ ] **SIGTERM 핸들러:** 신호를 받으면 현재 step을 마치고 체크포인트를 저장한 뒤 종료합니다. 분산 학습에서는 종료 플래그를 `all_reduce` 등으로 모든 rank에 맞춘 뒤 다 같이 저장해야 합니다.
-- [ ] **SIGTERM이 PID 1까지 전달되는지:** `sh -c "python train.py"`처럼 셸로 감싸면 Python이 신호를 받지 못할 수 있습니다. `exec`, `tini`를 쓰거나 `torchrun`을 PID 1로 실행하세요.
-- [ ] **`terminationGracePeriodSeconds`:** 기본값 30초는 큰 모델을 저장하기에 너무 짧습니다. drain 시작부터 EC2 terminate까지 약 10분이므로 그 안쪽(예: 480초)으로 늘립니다.
-- [ ] **노드 밖 스토리지:** 로컬 NVMe나 `emptyDir`는 인스턴스와 함께 사라집니다. FSx for Lustre, S3 등에 저장합니다. 저장이 10분 안에 끝나지 않으면 PyTorch DCP(Distributed Checkpoint)로 병렬 저장을 고려하세요.
-- [ ] **자동 재개:** 학습 코드는 시작할 때 최신 체크포인트를 불러오고, 잡에는 restart policy나 Kueue requeue를 설정합니다. 다음 블록이나 대체 용량도 준비해 둡니다.
-- [ ] **PDB:** 학습 파드에 `minAvailable: 100%` 같은 PodDisruptionBudget이 걸려 있으면 drain이 막힙니다. PDB는 voluntary disruption만 막고 EC2 terminate는 막지 못합니다. 그래서 저장할 수 있는 10분만 날리고 결국 강제로 종료됩니다. `kubectl get pdb`에서 `ALLOWED DISRUPTIONS`가 0인 PDB가 있는지 확인하세요.
-- [ ] **리허설:** `kubectl drain <node>`로 신호 전달 → 저장 → 재개까지 미리 확인합니다.
-
-> [!NOTE]
-> PDB는 Kubernetes 기본 리소스(`policy/v1`)로 **파드**를 보호하고, Eviction을 쓰는 모든 주체가 지킵니다. NodePool의 `disruption.budgets`는 Karpenter 필드로 **노드** 중단 수를 제한합니다. Karpenter는 budget이 허용해야 drain을 시작하고, drain 중에는 PDB가 허용해야 파드를 내보냅니다.
-
-### 참고: AWS ParallelCluster(Slurm)에서는 Capacity Block 만료를 어떻게 처리하나 ###
-
-Slurm 기반 [AWS ParallelCluster](https://docs.aws.amazon.com/parallelcluster/latest/ug/launch-instances-capacity-blocks.html)도 Capacity Block을 지원합니다. 다만 만료 시점의 동작이 Karpenter와 다르고, 알려진 이슈도 있습니다.
-
-**동작 방식** (ParallelCluster 문서 기준)
-* 큐에 `CapacityType: CAPACITY_BLOCK`과 `CapacityReservationId`를 지정합니다. Capacity Block 인스턴스는 모두 **static node**로 관리되므로 `MinCount`와 `MaxCount`가 같아야 합니다.
-  ```yaml
-  SlurmQueues:
-    - Name: gpu-cb
-      CapacityType: CAPACITY_BLOCK
-      ComputeResources:
-        - Name: p5
-          InstanceType: p5.48xlarge
-          MinCount: 4               # MaxCount와 같아야 함
-          MaxCount: 4
-          CapacityReservationTarget:
-            CapacityReservationId: cr-0123456789abcdef0
-  ```
-* 블록 시작 전에는 `clustermgtd`가 해당 노드를 `pcluster-{capacity_block_reservation_id}`라는 Slurm maintenance reservation에 넣어 둡니다. 잡을 제출할 수는 있지만 pending 상태로 기다립니다. 블록이 active가 되면 reservation이 지워지고 인스턴스가 뜹니다.
-* **블록 종료 시각이 되면** 노드는 다시 reservation/maintenance 상태로 돌아가고 인스턴스는 terminate됩니다. 문서는 *"It's up to users to resubmit/requeue the jobs to a new queue/compute resource when the CB is no longer active"* 라고 설명합니다. 즉 **다른 큐나 compute resource로 잡을 옮기는 일은 자동으로 이뤄지지 않습니다.**
-* Karpenter처럼 terminate 전에 노드를 미리 drain한다는 설명은 문서에 없습니다. 그래서 종료 시각까지 돌고 있던 잡은 인스턴스가 terminate될 때 함께 실패한다고 보고 대비해야 합니다.
-
-**알려진 이슈** (aws-parallelcluster GitHub)
-| 이슈 | 영향 버전 | 내용 | 회피 방법 |
-|---|---|---|---|
-| [#6870](https://github.com/aws/aws-parallelcluster/issues/6870) | 3.8.0 ~ 3.13.1 | compute resource가 **만료된** Capacity Reservation을 참조하고, 그 compute resource에 `InstanceType`이 없으면 `pcluster update-cluster` / `update-compute-fleet`가 `The capacity reservation ID 'cr-xxxxx' was not found` 오류로 실패할 수 있음 | compute resource에 `InstanceType`을 명시하고, 만료된 예약은 설정에서 정리 |
-| [#7465](https://github.com/aws/aws-parallelcluster/issues/7465) | 3.8.0 ~ 3.15.1 | 사용자가 static node에 직접 maintenance reservation(`Flags=maint`)을 만들면, ParallelCluster는 `pcluster-` 접두사가 붙은 reservation만 Capacity Block용으로 인식합니다. 그래서 그 노드를 교체할 때 새 인스턴스를 bootstrap 도중에 terminate하고 다시 띄우는 일을 무한 반복함 | static node에 직접 maintenance reservation을 만들지 않기. 이미 반복 중이면 `scontrol delete reservationname=<name>` |
-
-**만료 대비 (Slurm)**
-* 잡의 `--time` 제한을 블록 종료 시각보다 충분히 앞서 끝나도록 잡습니다.
-* 블록이 끝나기 전에 해당 파티션으로 새 잡이 들어가지 않게 막습니다: `scontrol update partitionname=<queue> state=INACTIVE`
-* 종료 직전에 체크포인트를 저장하게 하려면 Slurm의 `--signal` 옵션으로 time limit 전에 신호를 보낼 수 있습니다. 블록 종료 시각에 의한 terminate는 time limit과 별개이므로, 기본은 역시 **주기적 체크포인트**입니다.
-* 블록이 끝난 뒤에는 다음 블록이나 다른 큐로 잡을 다시 제출(requeue)하는 절차를 운영 스크립트로 준비해 둡니다.
-
-| | Karpenter (EKS) | ParallelCluster (Slurm) |
-|---|---|---|
-| 노드 관리 | NodeClaim (dynamic 또는 Static NodePool) | static node (`MinCount = MaxCount`) |
-| 블록 시작 전 | 블록 시작 전에는 노드가 뜨지 않음 | `pcluster-{id}` maintenance reservation으로 잡 pending |
-| 종료 전 drain | EC2 terminate 10분 전에 자동 cordon / drain | 문서에 사전 drain 설명 없음 |
-| 종료 후 잡 처리 | Pending 파드는 다른 NodePool(예: 온디맨드)로 스케줄링 가능 | 새 큐 / compute resource로 resubmit / requeue는 사용자 몫 |
-
----
-
-## 7. 예약을 넘는 수요: weight 기반 fallback ##
+## 6. 예약을 넘는 수요: weight 기반 fallback ##
 
 예약 전용 NodePool(`weight: 100`) 옆에 온디맨드 / Spot용 NodePool을 낮은 `weight`(예: `10`)로 하나 더 둡니다.
 
@@ -297,9 +227,10 @@ Static NodePool은 `weight`를 설정할 수 없어서 이 경쟁에 참여하�
 
 v1.16에서 추가된 `ReservedCapacityMigration` gate(Alpha)를 켜면 반대 방향도 됩니다. 온디맨드 노드가 돌고 있을 때 새 ODCR을 만들면, Karpenter가 노드를 재시작하지 않고 예약으로 migration합니다. Karpenter 컨트롤러 IAM 역할에 `ec2:ModifyInstanceCapacityReservationAttributes` 권한이 필요하고, Capacity Block은 대상이 아닙니다.
 
+
 ---
 
-## 8. 정리 ##
+## 7. 정리 ##
 
 | 목표 | 설정 |
 |---|---|
@@ -308,9 +239,8 @@ v1.16에서 추가된 `ReservedCapacityMigration` gate(Alpha)를 켜면 반대 �
 | 예약 노드 축소 방지 | `budgets: nodes "0"` 또는 `consolidateAfter: Never` + `expireAfter: Never` |
 | 파드 없이도 예약 수량만큼 유지 | Static NodePool `spec.replicas` (`StaticCapacity` gate) |
 | 꽉 찬 예약에서 drift 교체 | `TerminateFirstDrift` / `TerminateFirstRepair` |
-| Capacity Block 종료 대비 | 주기적 체크포인트 + SIGTERM 처리 + `terminationGracePeriodSeconds` + PDB 점검 |
 
-GPU 예약은 비싼 자원입니다. Karpenter로 예약을 먼저 쓰고, 예약 노드가 쉬지 않게 하고, Capacity Block이 끝나도 학습이 이어지게 구성하면 예약한 용량을 끝까지 활용할 수 있습니다.
+여기까지가 예약 용량을 "잘 쓰는" 방법입니다. 하지만 Capacity Block은 **끝나는 시각이 정해진 예약**이라, 블록이 끝날 때 학습을 어떻게 안전하게 마무리하고 이어 갈지가 더 중요합니다. [2편](eks-capacity-block-part2-expiry-handling.md)에서는 Capacity Block 만료 시점의 동작을 시간 순서로 살펴보고, Karpenter, Managed Node Group, AWS ParallelCluster를 비교합니다.
 
 ---
 
@@ -320,7 +250,7 @@ GPU 예약은 비싼 자원입니다. Karpenter로 예약을 먼저 쓰고, 예�
 * [Karpenter - Disruption](https://karpenter.sh/docs/concepts/disruption/)
 * [Karpenter - Settings (Feature Gates)](https://karpenter.sh/docs/reference/settings/)
 * [Karpenter Blueprints - Static NodePool](https://aws-samples.github.io/karpenter-blueprints/blueprints/static-nodepool/)
+* [Karpenter Blueprints - Reserved Capacity](https://aws-samples.github.io/karpenter-blueprints/blueprints/reserved-capacity/)
 * [Amazon EKS - Manage compute for AI/ML workloads with EKS Auto Mode and Karpenter](https://docs.aws.amazon.com/eks/latest/userguide/ml-node-pools.html)
-* [Amazon EKS - Capacity Blocks for ML with managed node groups](https://docs.aws.amazon.com/eks/latest/userguide/capacity-blocks.html)
-* [Amazon EC2 - Capacity Blocks for ML](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html)
-* [Kubernetes - Disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/)
+* [AWS 기술 블로그 - 분산 학습을 위한 AWS 컴퓨트 선택 가이드 (2편: 초대규모 스케일링과 인스턴스 확보)](https://aws.amazon.com/ko/blogs/tech/aws-compute-distributed-training-guide-massive-scaling/)
+* [AWS 기술 블로그 - 분산 학습을 위한 AWS 컴퓨트 선택 가이드 (3편: 클러스터 구축과 운영)](https://aws.amazon.com/ko/blogs/tech/cluster-construction-and-operation/)
