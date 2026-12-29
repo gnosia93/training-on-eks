@@ -69,7 +69,48 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 ### 1.4 Capacity Blocks for ML ###
 * Capacity Block은 open 매칭이 안 되는 **targeted 예약**이라서 예약 ID를 반드시 지정해야 합니다.
 * Karpenter에서는 `capacityReservationSelectorTerms`에 여러 Capacity Block을 태그나 ID로 묶어서 NodePool 하나로 관리할 수 있습니다.
-* Capacity Block은 종료 시각이 정해져 있고, 끝나도 온디맨드로 전환되지 않습니다. EC2는 종료 **30분 전**(UltraServer는 60분 전)부터 인스턴스를 회수합니다. Karpenter는 그보다 **10분 먼저** 노드 drain을 시작하므로, 실제로는 종료 약 40분 전(UltraServer는 70분 전)부터 파드가 빠집니다. 학습 잡은 그 전에 체크포인트를 저장하도록 구성해야 합니다.
+* Capacity Block은 종료 시각이 정해져 있고, 끝나도 온디맨드로 전환되지 않습니다. EC2는 종료 **30분 전**(UltraServer는 60분 전)부터 인스턴스를 회수합니다. Karpenter는 그보다 **10분 먼저** 노드 drain을 시작하므로, 실제로는 종료 약 40분 전(UltraServer는 70분 전)부터 파드가 빠집니다.
+
+#### 자동인 것 / 직접 해야 하는 것 ####
+| 구분 | 내용 |
+|---|---|
+| **자동 (Karpenter)** | Capacity Block으로 뜬 노드는 Karpenter가 블록 종료 시각을 알고 있어서, EC2 회수 10분 전에 노드를 자동으로 cordon / drain합니다. v1.6 이상에서 `ReservedCapacity`가 켜져 있고 `capacityReservationSelectorTerms`로 블록을 선택한 경우에 해당하며, 따로 설정할 것은 없습니다. |
+| **직접 (학습 코드 / 잡 설정)** | 체크포인트 저장. drain은 파드를 내보낼 뿐이고 학습 상태를 저장해 주지는 않습니다. |
+
+파드가 빠질 때는 다음 순서로 진행됩니다.
+1. 컨테이너에 **SIGTERM**이 갑니다.
+2. `terminationGracePeriodSeconds` 동안 기다립니다(기본 **30초**).
+3. 그래도 끝나지 않으면 **SIGKILL**로 강제 종료합니다.
+
+SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 죽고, 마지막 체크포인트 이후 진행분을 잃습니다. 또 기본값 30초는 큰 모델의 체크포인트를 저장하기에 너무 짧습니다. drain이 시작되고 EC2가 회수를 시작하기까지 약 **10분**밖에 없으므로, 저장은 이 시간 안에 끝나야 합니다.
+
+#### 대응 방법 ####
+1. **주기적 체크포인트 (필수):** N step 또는 N분마다 저장합니다. 시그널 처리가 실패해도 잃는 양이 줄어듭니다.
+2. **SIGTERM 핸들러 (보조):** 시그널을 받으면 현재 step을 마치고 체크포인트를 저장한 뒤 종료합니다. 분산 학습에서는 모든 rank가 함께 저장해야 해서 구현이 까다로우므로, 1번을 우선하고 이것은 보조로 둡니다.
+   ```python
+   import signal
+
+   stop_requested = False
+   def handle_sigterm(signum, frame):
+       global stop_requested
+       stop_requested = True
+
+   signal.signal(signal.SIGTERM, handle_sigterm)
+
+   for step, batch in enumerate(loader):
+       train_step(batch)
+       if step % ckpt_interval == 0 or stop_requested:
+           save_checkpoint(step)        # 분산 학습이면 모든 rank가 호출
+       if stop_requested:
+           break
+   ```
+   > 이 예시는 간단히 하려고 rank마다 자기 플래그만 봅니다. 실제 분산 학습에서는 신호를 늦게 받은 rank가 있을 수 있으므로, `stop_requested`를 `all_reduce` 같은 방법으로 모든 rank에 맞춘 뒤 다 같이 저장하고 종료하세요.
+3. **`terminationGracePeriodSeconds` 늘리기:** 저장 시간보다 길게, 그러면서 10분보다는 짧게 설정합니다.
+   ```yaml
+   spec:
+     terminationGracePeriodSeconds: 480   # 8분 (drain 시작 ~ EC2 회수 사이 10분 이내)
+   ```
+4. **블록 종료 시각에 맞춘 잡 일정 관리:** 블록이 끝날 무렵 잡이 중간에 잘리지 않게 스케줄링 단계에서 조절하는 것이 가장 안전합니다(예: Kueue로 잡 시작 시각 제한, 종료 직전에는 새 잡을 제출하지 않기).
 
 ### 1.5 비교 ###
 
