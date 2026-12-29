@@ -26,14 +26,18 @@
 |---|---|---|---|
 | 대상 인스턴스 | 대부분의 인스턴스 타입 | C, G, I, M, R, T, U, X 패밀리 | P 계열(p4d, p5 등), Trainium 같은 ML 학습용 가속기 |
 | 예약 방식 | 요청 즉시 생성 (용량과 On-Demand 할당량이 있으면 바로 `active`) | 시작일과 수량을 요청 → AWS **assessment(심사)** 후 결정 | 구매 가능한 offering을 조회해서 바로 구매 |
-| 요청 시점 | 지금 | 시작 5~120일 전 (8주 이상 전 권장) | 최대 약 8주 전 |
-| 최소 규모 / 기간 | 1대, 기간 제한 없음 | 최소 32 vCPU, 최소 약정 기간 14일(C, G, I, M, R, T) / 12주(U, X) | 1대부터, 1~14일 또는 7일 단위로 최대 182일 |
-| 결제 | 온디맨드 요금. 쓰든 안 쓰든 예약 수량만큼 과금 | ODCR과 같음 | 구매 시 전액 선결제, 취소 불가 |
+| 요청 시점 | 지금 | 시작 5~120일 전 (8주 이상 전 권장) | 시작 시각 최대 8주 전까지. 빠르면 30분 뒤 시작하는 offering도 조회됨 |
+| 최소 규모 / 기간 | 1대, 기간 제한 없음 | 최소 32 vCPU, 최소 약정 기간 14일(C, G, I, M, R, T) / 12주(U, X) | 1대부터, 1~14일(1일 단위) 또는 15~182일(7일 단위) |
+| 최대 규모 | On-Demand Instance 할당량(vCPU) 이내 | On-Demand Instance 할당량 이내 | **블록당 최대 64대**, 특정 날짜 기준 AWS Organization 전체 **최대 256대**. 64대 블록은 일부 타입 / 리전에서 지원되지 않음. On-Demand 할당량에는 포함되지 않음 |
+| 결제 | 온디맨드 요금. 쓰든 안 쓰든 예약 수량만큼 과금 | ODCR과 같음 | 예약 요금은 구매 시 전액 선결제, 취소 불가. OS 요금은 실행 중에 별도 과금 |
+| 가격 수준 | 온디맨드와 같음 | 온디맨드와 같음 | 온디맨드보다 **약 40~50% 낮은** 시간당 요금(AWS ML 블로그 기준). 가격은 수요 / 공급에 따라 **매월** 바뀌고, 구매 시점의 가격으로 고정 |
 | 예약 조건 | 인스턴스 타입 + AZ + 플랫폼 + 테넌시 + 수량 | ODCR과 같음 | 인스턴스 타입 + AZ + 기간 + 수량 |
-| 종료 후 | 인스턴스는 일반 온디맨드로 계속 실행 | ODCR과 같음 | EC2가 종료 30분 전부터 인스턴스를 terminate |
+| 종료 후 | 인스턴스는 일반 온디맨드로 계속 실행 | ODCR과 같음 | 블록은 **11:30 UTC**에 끝나고, EC2는 마지막 날 **11:00 UTC**부터 인스턴스를 terminate |
 | 인스턴스 매칭 | open 또는 targeted | ODCR과 같음 | targeted만 (예약 ID 지정 필요) |
 | Karpenter 라벨 (`capacity-reservation-type`) | `default` | `default` | `capacity-block` |
 
+* **Capacity Block 할인율:** AWS ML 블로그 기준으로, us-east-1의 `p5.48xlarge`는 Capacity Block이 시간당 $34.608, 온디맨드가 $55.04입니다(약 37% 낮음). 블로그는 "40~50% 낮은 시간당 요금"이라고 설명합니다. 다만 EC2 가격 페이지에는 할인율이 따로 적혀 있지 않고, 가격이 매월 바뀌므로 구매 전에 offering의 `UpfrontFee`로 확인하세요.
+* Capacity Block은 placement group을 지원하지 않습니다. 대신 블록 안의 인스턴스는 자동으로 EC2 UltraCluster 안에 가깝게 배치됩니다.
 * **Future-dated ODCR**은 일반 ODCR을 미래 날짜부터 시작하게 예약하는 것입니다. 시작한 뒤에는 일반 ODCR과 똑같이 동작합니다.
 * **p5, p4d 같은 학습용 대형 GPU는 future-dated ODCR 대상 패밀리에 들어 있지 않습니다.** 그래서 이런 GPU를 미래 날짜로 확보하려면 사실상 Capacity Block을 써야 합니다.
 * 반대로 G 계열(g5, g6, g6e 등)은 Capacity Block 대상이 아니고 ODCR로 예약합니다.
@@ -257,6 +261,8 @@ v1.16에서 추가된 `ReservedCapacityMigration` gate(Alpha)를 켜면 반대 �
 * [Karpenter - Utilizing On-Demand Capacity Reservations and Capacity Blocks](https://karpenter.sh/docs/tasks/odcrs/)
 * [Amazon EC2 - Create a Capacity Reservation (즉시 / future-dated)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-create.html)
 * [Amazon EC2 - Capacity Blocks for ML](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html)
+* [Amazon EC2 Capacity Blocks for ML 가격](https://aws.amazon.com/ec2/capacityblocks/pricing/)
+* [AWS ML Blog - Secure short-term GPU capacity for ML workloads with EC2 Capacity Blocks for ML and SageMaker training plans](https://aws.amazon.com/blogs/machine-learning/secure-short-term-gpu-capacity-for-ml-workloads-with-ec2-capacity-blocks-for-ml-and-sagemaker-training-plans/)
 * [Karpenter - NodePools](https://karpenter.sh/docs/concepts/nodepools/)
 * [Karpenter - Disruption](https://karpenter.sh/docs/concepts/disruption/)
 * [Karpenter - Settings (Feature Gates)](https://karpenter.sh/docs/reference/settings/)

@@ -85,6 +85,7 @@ aws ec2 purchase-capacity-block \
   --tag-specifications 'ResourceType=capacity-reservation,Tags=[{Key=karpenter.sh/discovery,Value=<cluster-name>},{Key=purpose,Value=cb-test}]'
 ```
 * 구매할 수 있는 인스턴스 타입과 가격은 리전과 시점에 따라 다릅니다. offering 조회 결과로 결정합니다.
+* 가장 작은 CB 대상 타입은 **`p5.4xlarge`(H100 1장)**입니다. EC2 문서 기준으로 us-east-1, us-east-2, us-west-2, ap-northeast-1 등에서는 지원하지만 **서울(ap-northeast-2)에서는 지원하지 않습니다.** 비용을 줄이려면 이 타입이 지원되는 리전에서 테스트하는 것을 고려하세요.
 * G8(`do-not-disrupt`)까지 한 블록에서 확인하려면 **2대**가 필요합니다(5장 참고). 1대만 산다면 G8은 별도 블록에서 확인합니다.
 * 이 문서의 2단계 예시는 `us-east-1a`, `p5.48xlarge` 1대, 예약 ID `cr-0123456789abcdef0`입니다.
 

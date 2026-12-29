@@ -28,7 +28,7 @@ Capacity Blocks for ML은 GPU를 정해진 기간 동안 확실하게 확보할 
               └ 남아 있던 파드는 인스턴스와 함께 종료
 ```
 
-* EC2는 블록 종료 **30분 전**(UltraServer 타입은 60분 전)부터 인스턴스를 terminate합니다.
+* Capacity Block은 **11:30 UTC**(한국 시간 20:30)에 끝나고, EC2는 마지막 날 **11:00 UTC**부터, 즉 종료 **30분 전**(UltraServer 타입은 60분 전)부터 인스턴스를 terminate합니다.
 * Karpenter는 그보다 **10분 먼저** 노드를 cordon하고 drain합니다. 따라서 학습 파드에게 주어지는 시간은 drain 시작부터 EC2 terminate까지 **약 10분**입니다.
 
 | 구분 | 내용 |
