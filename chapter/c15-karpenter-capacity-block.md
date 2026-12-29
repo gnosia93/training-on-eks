@@ -10,8 +10,8 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 > | ODCR 지원 (`capacity-type: reserved`) | `ReservedCapacity` | v1.3 | v1.3~v1.5 Alpha(false), v1.6부터 Beta(**true**) |
 > | Capacity Blocks for ML | `ReservedCapacity` | v1.6 | Beta(true) |
 > | Static NodePool (`spec.replicas`) | `StaticCapacity` | v1.8 | Alpha(**false**) |
-> | Static NodePool 한도 도달 시 선삭제 후 교체 | `TerminateFirstDrift`, `TerminateFirstRepair` | v1.15 | Alpha(false) |
-> | 실행 중인 온디맨드 노드를 ODCR로 편입 | `ReservedCapacityMigration` (AWS gate) | v1.16 | Alpha(false) |
+> | Static NodePool 한도 도달 시 기존 노드 terminate 후 교체 (terminate-first) | `TerminateFirstDrift`, `TerminateFirstRepair` | v1.15 | Alpha(false) |
+> | 실행 중인 온디맨드 노드를 ODCR로 migration | `ReservedCapacityMigration` (AWS gate) | v1.16 | Alpha(false) |
 
 ### Feature Gate와 성숙도 단계 ###
 **Feature gate**는 새 기능을 켜고 끄는 스위치입니다. 아직 충분히 검증되지 않은 기능은 코드에 들어 있어도 기본으로 꺼져 있고, 사용자가 직접 켜야 동작합니다. self-managed Karpenter에서는 Helm 값으로 켜며, 컨트롤러의 `FEATURE_GATES` 환경변수에 반영됩니다(AWS 전용 gate는 `AWS_FEATURE_GATES`).
@@ -39,7 +39,7 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 ### 1.2 예약 소진 시 Fallback ###
 * **Karpenter:** 예약 수량을 모두 쓰면 같은 NodePool 안에서(또는 weight가 낮은 다른 NodePool로) 온디맨드나 Spot 인스턴스를 바로 띄웁니다. 그래서 Pending 파드가 오래 기다리지 않습니다.
 * **MNG:** 노드 그룹 단위로 인스턴스 타입과 서브넷(AZ)이 고정됩니다. 예약 용량이 다 차면 다른 AZ나 다른 인스턴스 타입으로 넘어가기 어렵습니다.
-* **반대 방향 (온디맨드 → 예약 편입):** v1.16부터 AWS feature gate `ReservedCapacityMigration`(Alpha)을 켜면, 온디맨드 노드가 돌고 있는 상태에서 새 ODCR을 만들었을 때 Karpenter가 그 노드를 **교체 없이** 예약으로 옮깁니다. 파드와 노드는 재시작되지 않습니다.
+* **반대 방향 (온디맨드 → 예약 migration):** v1.16부터 AWS feature gate `ReservedCapacityMigration`(Alpha)을 켜면, 온디맨드 노드가 돌고 있는 상태에서 새 ODCR을 만들었을 때 Karpenter가 그 노드를 **교체 없이** 예약으로 옮깁니다. 파드와 노드는 재시작되지 않습니다.
   * `ReservedCapacity` gate도 켜져 있어야 동작합니다.
   * **Karpenter 컨트롤러(파드)의 IAM 역할**에 `ec2:ModifyInstanceCapacityReservationAttributes` 권한이 필요합니다. 이 API는 Karpenter 파드가 직접 호출합니다. 그래서 EC2NodeClass `spec.role`에 적는 **노드 역할**(`KarpenterNodeRole-*`)이 아니라, IRSA나 EKS Pod Identity로 Karpenter ServiceAccount에 연결된 **컨트롤러 역할**(`KarpenterControllerRole-*`)에 추가해야 합니다.
     ```bash
@@ -60,7 +60,7 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
     ```
     `Resource`는 예시입니다. 운영 환경에서는 태그 조건 등으로 범위를 좁히는 것을 권장합니다.
   * 옮겨진 노드에는 `karpenter.sh/capacity-type: reserved` 라벨이 붙고, 되돌릴 수 없습니다.
-  * 대상은 일반(default) ODCR뿐이고, Capacity Block은 편입 대상이 아닙니다.
+  * 대상은 일반(default) ODCR뿐이고, Capacity Block은 migration 대상이 아닙니다.
 
 ### 1.3 비용을 고려한 Consolidation ###
 * ODCR은 인스턴스를 띄우지 않아도 예약 기간 동안 요금이 나갑니다. 그래서 예약을 넘어서 띄운 온디맨드 노드를 줄이는 것이 비용 절감의 핵심입니다.
@@ -69,12 +69,12 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 ### 1.4 Capacity Blocks for ML ###
 * Capacity Block은 open 매칭이 안 되는 **targeted 예약**이라서 예약 ID를 반드시 지정해야 합니다.
 * Karpenter에서는 `capacityReservationSelectorTerms`에 여러 Capacity Block을 태그나 ID로 묶어서 NodePool 하나로 관리할 수 있습니다.
-* Capacity Block은 종료 시각이 정해져 있고, 끝나도 온디맨드로 전환되지 않습니다. EC2는 종료 **30분 전**(UltraServer는 60분 전)부터 인스턴스를 회수합니다. Karpenter는 그보다 **10분 먼저** 노드 drain을 시작하므로, 실제로는 종료 약 40분 전(UltraServer는 70분 전)부터 파드가 빠집니다.
+* Capacity Block은 종료 시각이 정해져 있고, 끝나도 온디맨드로 전환되지 않습니다. EC2는 종료 **30분 전**(UltraServer는 60분 전)부터 인스턴스를 종료(terminate)합니다. Karpenter는 그보다 **10분 먼저** 노드 drain을 시작하므로, 실제로는 종료 약 40분 전(UltraServer는 70분 전)부터 파드가 빠집니다.
 
 #### 자동인 것 / 직접 해야 하는 것 ####
 | 구분 | 내용 |
 |---|---|
-| **자동 (Karpenter)** | Capacity Block으로 뜬 노드는 Karpenter가 블록 종료 시각을 알고 있어서, EC2 회수 10분 전에 노드를 자동으로 cordon / drain합니다. v1.6 이상에서 `ReservedCapacity`가 켜져 있고 `capacityReservationSelectorTerms`로 블록을 선택한 경우에 해당하며, 따로 설정할 것은 없습니다. |
+| **자동 (Karpenter)** | Capacity Block으로 뜬 노드는 Karpenter가 블록 종료 시각을 알고 있어서, EC2가 종료(terminate)를 시작하기 10분 전에 노드를 자동으로 cordon / drain합니다. v1.6 이상에서 `ReservedCapacity`가 켜져 있고 `capacityReservationSelectorTerms`로 블록을 선택한 경우에 해당하며, 따로 설정할 것은 없습니다. |
 | **직접 (학습 코드 / 잡 설정)** | 체크포인트 저장. drain은 파드를 내보낼 뿐이고 학습 상태를 저장해 주지는 않습니다. |
 
 파드가 빠질 때는 다음 순서로 진행됩니다.
@@ -82,7 +82,7 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 2. `terminationGracePeriodSeconds` 동안 기다립니다(기본 **30초**).
 3. 그래도 끝나지 않으면 **SIGKILL**로 강제 종료합니다.
 
-SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 죽고, 마지막 체크포인트 이후 진행분을 잃습니다. 또 기본값 30초는 큰 모델의 체크포인트를 저장하기에 너무 짧습니다. drain이 시작되고 EC2가 회수를 시작하기까지 약 **10분**밖에 없으므로, 저장은 이 시간 안에 끝나야 합니다.
+SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 죽고, 마지막 체크포인트 이후 진행분을 잃습니다. 또 기본값 30초는 큰 모델의 체크포인트를 저장하기에 너무 짧습니다. drain이 시작되고 EC2가 종료(terminate)를 시작하기까지 약 **10분**밖에 없으므로, 저장은 이 시간 안에 끝나야 합니다.
 
 #### 대응 방법 ####
 1. **주기적 체크포인트 (필수):** N step 또는 N분마다 저장합니다. 시그널 처리가 실패해도 잃는 양이 줄어듭니다.
@@ -108,14 +108,14 @@ SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 �
 3. **`terminationGracePeriodSeconds` 늘리기:** 저장 시간보다 길게, 그러면서 10분보다는 짧게 설정합니다.
    ```yaml
    spec:
-     terminationGracePeriodSeconds: 480   # 8분 (drain 시작 ~ EC2 회수 사이 10분 이내)
+     terminationGracePeriodSeconds: 480   # 8분 (drain 시작 ~ EC2 terminate 시작 사이 10분 이내)
    ```
 4. **블록 종료 시각에 맞춘 잡 일정 관리:** 블록이 끝날 무렵 잡이 중간에 잘리지 않게 스케줄링 단계에서 조절하는 것이 가장 안전합니다(예: Kueue로 잡 시작 시각 제한, 종료 직전에는 새 잡을 제출하지 않기).
 
 #### 체크리스트 ####
 - [ ] **주기적 체크포인트:** N step / N분마다 저장합니다. SIGTERM 핸들러는 보조입니다.
 - [ ] **SIGTERM이 PID 1까지 전달되는지:** SIGTERM은 컨테이너의 PID 1에만 갑니다. `sh -c "python train.py"`처럼 셸로 감싸면 Python이 신호를 받지 못할 수 있습니다. `exec`로 실행하거나, `tini`를 쓰거나, `torchrun`을 PID 1로 직접 실행하세요(`torchrun`은 받은 신호를 워커에 전달합니다).
-- [ ] **노드 밖 스토리지에 저장:** 로컬 NVMe(`instanceStorePolicy: RAID0`)와 `emptyDir`는 노드가 회수될 때 같이 사라집니다. FSx for Lustre, S3, EFS 등에 저장하세요.
+- [ ] **노드 밖 스토리지에 저장:** 로컬 NVMe(`instanceStorePolicy: RAID0`)와 `emptyDir`는 노드가 종료(terminate)될 때 같이 사라집니다. FSx for Lustre, S3, EFS 등에 저장하세요.
 - [ ] **저장 시간 측정:** 저장이 10분 안에 끝나는지 미리 재 봅니다. 오래 걸리면 PyTorch DCP(Distributed Checkpoint)로 병렬 저장하거나 비동기 저장을 고려합니다.
 - [ ] **`terminationGracePeriodSeconds`:** 저장 시간보다 길게, 10분보다는 짧게 설정합니다.
 - [ ] **자동 재개:** 학습 코드는 시작할 때 최신 체크포인트를 불러와야 합니다. 잡 쪽에도 재시작 설정이 있어야 합니다(TrainJob / PyTorchJob restart policy, Kueue requeue). 블록이 끝난 뒤 이어서 돌릴 다음 블록이나 대체 용량(온디맨드 NodePool)도 준비해 둡니다.
@@ -129,12 +129,12 @@ PodDisruptionBudget(PDB)은 "이 파드들 중 최소 몇 개는 항상 살아 �
 종료 40분 전  Karpenter가 노드 cordon + drain 시작 (파드마다 Eviction 호출)
               ├ PDB가 허용 → SIGTERM → 체크포인트 저장 → 정상 종료 ✅
               └ PDB가 거부 → SIGTERM 자체가 오지 않음, 학습은 계속 돌고 eviction만 재시도 ⛔
-종료 30분 전  EC2가 인스턴스 회수 (EC2는 PDB를 모름)
+종료 30분 전  EC2가 인스턴스 종료(terminate) 시작 (EC2는 PDB를 모름)
               └ 남아 있던 파드는 인스턴스와 함께 종료 ❌
 ```
 
-* PDB는 **자발적 중단**(drain, eviction)만 막고, 인스턴스 회수 같은 **비자발적 중단**은 막지 못합니다.
-* 회수 시점에 kubelet의 graceful node shutdown이 설정돼 있으면 SIGTERM이 갈 수도 있습니다. 하지만 기본 설정에 의존할 수 없고 시간도 짧습니다. 따라서 **정상 종료(SIGTERM과 저장 시간)를 보장받지 못하고 강제로 종료될 수 있다**고 보고 대비해야 합니다.
+* PDB는 **자발적 중단(voluntary disruption)**(drain, eviction)만 막고, 인스턴스 종료 같은 **비자발적 중단(involuntary disruption)**은 막지 못합니다.
+* 종료 시점에 kubelet의 graceful node shutdown이 설정돼 있으면 SIGTERM이 갈 수도 있습니다. 하지만 기본 설정에 의존할 수 없고 시간도 짧습니다. 따라서 **정상 종료(SIGTERM과 저장 시간)를 보장받지 못하고 강제로 종료될 수 있다**고 보고 대비해야 합니다.
 * 결국 PDB로 drain을 막으면 미리 저장할 수 있는 10분만 날리고, 종료 자체는 피하지 못합니다.
 
 **확인 방법:**
@@ -155,7 +155,7 @@ kubectl get pods -n <ns> -l <위에서 나온 라벨>   # 학습 파드가 나�
 | PDB가 꼭 필요함 | `minAvailable: 100%` 대신 `maxUnavailable: 1` 이상으로 eviction 허용 |
 
 * **`karpenter.sh/do-not-disrupt: "true"` 어노테이션:** 학습 파드가 consolidation으로 쫓겨나지 않게 하려고 자주 붙입니다. 이 어노테이션이 Capacity Block 종료 시 drain에도 적용되는지는 [Disruption 문서](https://karpenter.sh/docs/concepts/disruption/)와 테스트로 확인하세요.
-* **안전장치:** NodePool의 `spec.template.spec.terminationGracePeriod`를 설정하면, 그 시간이 지난 뒤에는 PDB나 `do-not-disrupt`가 있어도 Karpenter가 파드를 강제로 지웁니다. EC2 회수 전에 끝나도록 10분 안쪽으로 잡으세요.
+* **안전장치:** NodePool의 `spec.template.spec.terminationGracePeriod`를 설정하면, 그 시간이 지난 뒤에는 PDB나 `do-not-disrupt`가 있어도 Karpenter가 파드를 강제로 지웁니다. EC2 terminate 전에 끝나도록 10분 안쪽으로 잡으세요.
 
 > [!NOTE]
 > PDB는 Karpenter NodePool 설정이 아니라 Kubernetes 기본 리소스(`policy/v1`)입니다. 파드가 있는 네임스페이스에 독립된 리소스로 만들고, Karpenter, `kubectl drain`, Cluster Autoscaler, MNG 업그레이드 등 Eviction을 쓰는 모든 주체가 지킵니다. NodePool의 `disruption.budgets`와는 다른 것입니다(2.2절 참고).
@@ -241,7 +241,7 @@ budgets:
 * `budgets`를 쓰지 않으면 기본값은 `nodes: "10%"`입니다.
 * budget이 여러 개 걸리면 **가장 엄격한 것**이 적용됩니다.
 * 위 방법 A에서는 `Drifted`가 `reasons`에 없으므로 기본 budget에 따라 교체됩니다. 그래서 AMI 업데이트는 계속 반영됩니다.
-* **자발적 중단에만 적용됩니다.** Spot 중단, Capacity Block 종료, `expireAfter` 만료는 budget으로 막을 수 없습니다. `expireAfter: Never`를 따로 설정하는 이유가 이것입니다.
+* **자발적 중단(graceful disruption: Consolidation, Drift)에만 적용됩니다.** Spot Interruption, Capacity Block 종료, `expireAfter`에 의한 Expiration 같은 강제 중단(forceful disruption)은 budget으로 막을 수 없습니다. `expireAfter: Never`를 따로 설정하는 이유가 이것입니다.
 
 | | PDB | NodePool `disruption.budgets` |
 |---|---|---|
@@ -383,9 +383,9 @@ Karpenter는 drift나 장애(unhealthy) 노드를 교체할 때 **새 노드를 
 
 * 일반 온디맨드라면 `limits.nodes`를 `replicas`보다 크게 잡아서 여유를 두면 됩니다.
 * 그런데 **예약 수량을 모두 쓰고 있으면** 여유를 둬도 새 노드를 띄울 자리가 없어서 교체가 진행되지 않습니다. 위 예시처럼 4대 예약에 `replicas: 4`이면 AMI 업데이트로 drift가 생겨도 교체가 멈춰 있게 됩니다.
-* v1.15부터 `TerminateFirstDrift` / `TerminateFirstRepair` gate(Alpha)를 켜면, 한도에 도달했을 때 **기존 노드를 먼저 지우고** 새 노드를 띄웁니다. 그래서 꽉 찬 예약에서도 교체할 수 있습니다. 교체 중에는 그 노드의 용량이 잠시 줄어들기 때문에, 학습 잡이 돌고 있지 않을 때 진행하는 것이 안전합니다.
+* v1.15부터 `TerminateFirstDrift` / `TerminateFirstRepair` gate(Alpha)를 켜면, 한도에 도달했을 때 **기존 노드를 먼저 terminate하고** 새 노드를 띄웁니다. 그래서 꽉 찬 예약에서도 교체할 수 있습니다. 교체 중에는 그 노드의 용량이 잠시 줄어들기 때문에, 학습 잡이 돌고 있지 않을 때 진행하는 것이 안전합니다.
 * 만료(`expireAfter`)된 노드는 교체 노드를 미리 띄우지 않고 바로 종료한 뒤 `replicas`만큼 다시 채웁니다. 예약 노드는 `expireAfter: Never`로 두는 것을 권장합니다.
-* Capacity Block은 종료 시각이 되면 EC2가 회수하므로 static NodePool이라도 노드가 사라집니다. 블록이 끝난 뒤 Karpenter가 `replicas`를 다시 채우려고 시도할 때 남은 예약이 없으면 노드를 띄우지 못합니다. 블록이 끝나면 `replicas`를 0으로 줄이거나 NodePool을 삭제하세요.
+* Capacity Block은 종료 시각 전에 EC2가 terminate하므로 static NodePool이라도 노드가 사라집니다. 블록이 끝난 뒤 Karpenter가 `replicas`를 다시 채우려고 시도할 때 남은 예약이 없으면 노드를 띄우지 못합니다. 블록이 끝나면 `replicas`를 0으로 줄이거나 NodePool을 삭제하세요.
 
 ## 3. 운영 팁 - weight 기반 Fallback ##
 
