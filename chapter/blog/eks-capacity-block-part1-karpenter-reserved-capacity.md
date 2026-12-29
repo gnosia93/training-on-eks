@@ -20,7 +20,7 @@
 
 ## 1. 배경: ODCR과 Capacity Blocks for ML ##
 
-두 방식 모두 **"특정 인스턴스 타입을 특정 AZ에 N대 띄울 수 있는 용량"**을 미리 확보합니다. GPU 장 수가 아니라 **인스턴스 대수(instance count)** 단위로 예약합니다.
+세 방식 모두 **"특정 인스턴스 타입을 특정 AZ에 N대 띄울 수 있는 용량"**을 미리 확보합니다. GPU 장 수가 아니라 **인스턴스 대수(instance count)** 단위로 예약합니다.
 
 | | ODCR (즉시 시작) | Future-dated ODCR | Capacity Blocks for ML |
 |---|---|---|---|
