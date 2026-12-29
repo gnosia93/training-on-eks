@@ -119,8 +119,46 @@ SIGTERM을 받아도 학습 코드가 아무것도 하지 않으면 그대로 �
 - [ ] **저장 시간 측정:** 저장이 10분 안에 끝나는지 미리 재 봅니다. 오래 걸리면 PyTorch DCP(Distributed Checkpoint)로 병렬 저장하거나 비동기 저장을 고려합니다.
 - [ ] **`terminationGracePeriodSeconds`:** 저장 시간보다 길게, 10분보다는 짧게 설정합니다.
 - [ ] **자동 재개:** 학습 코드는 시작할 때 최신 체크포인트를 불러와야 합니다. 잡 쪽에도 재시작 설정이 있어야 합니다(TrainJob / PyTorchJob restart policy, Kueue requeue). 블록이 끝난 뒤 이어서 돌릴 다음 블록이나 대체 용량(온디맨드 NodePool)도 준비해 둡니다.
-- [ ] **PDB가 drain을 막지 않는지:** `minAvailable: 100%` 같은 PodDisruptionBudget은 drain을 막을 수 있습니다. 그래도 EC2는 정해진 시각에 인스턴스를 회수하므로, 그때는 SIGTERM 없이 바로 종료되어 저장할 기회가 없습니다.
+- [ ] **PDB가 drain을 막지 않는지:** 아래 "PDB와 drain" 참고.
 - [ ] **미리 테스트:** `kubectl drain <node>`로 실제와 같은 상황을 만들어, 신호 전달 → 저장 → 재개까지 처음부터 끝까지 확인합니다.
+
+#### PDB와 drain ####
+PodDisruptionBudget(PDB)은 "이 파드들 중 최소 몇 개는 항상 살아 있어야 한다"는 규칙입니다. Karpenter의 drain은 파드를 바로 지우지 않고 **Eviction API**로 내보내도 되는지 묻는데, PDB가 이를 거부하면 파드는 노드에 남습니다.
+
+```
+종료 40분 전  Karpenter가 노드 cordon + drain 시작 (파드마다 Eviction 호출)
+              ├ PDB가 허용 → SIGTERM → 체크포인트 저장 → 정상 종료 ✅
+              └ PDB가 거부 → SIGTERM 자체가 오지 않음, 학습은 계속 돌고 eviction만 재시도 ⛔
+종료 30분 전  EC2가 인스턴스 회수 (EC2는 PDB를 모름)
+              └ 남아 있던 파드는 인스턴스와 함께 종료 ❌
+```
+
+* PDB는 **자발적 중단**(drain, eviction)만 막고, 인스턴스 회수 같은 **비자발적 중단**은 막지 못합니다.
+* 회수 시점에 kubelet의 graceful node shutdown이 설정돼 있으면 SIGTERM이 갈 수도 있습니다. 하지만 기본 설정에 의존할 수 없고 시간도 짧습니다. 따라서 **정상 종료(SIGTERM과 저장 시간)를 보장받지 못하고 강제로 종료될 수 있다**고 보고 대비해야 합니다.
+* 결국 PDB로 drain을 막으면 미리 저장할 수 있는 10분만 날리고, 종료 자체는 피하지 못합니다.
+
+**확인 방법:**
+```bash
+kubectl get pdb -n <학습-네임스페이스>
+# ALLOWED DISRUPTIONS가 0이면 그 PDB에 걸린 파드는 하나도 내보낼 수 없음
+
+kubectl get pdb <pdb-name> -n <ns> -o jsonpath='{.spec.selector}'
+kubectl get pods -n <ns> -l <위에서 나온 라벨>   # 학습 파드가 나오면 해당
+```
+
+**해결 방법:**
+| 상황 | 방법 |
+|---|---|
+| 누군가 직접 만든 PDB | 학습 잡에는 필요 없으니 삭제 |
+| Helm chart / operator가 만든 PDB | values에서 PDB 생성 끄기 (옵션 이름은 chart마다 다름) |
+| 다른 파드와 selector가 겹침 | 학습 파드와 겹치지 않는 라벨로 selector 변경 |
+| PDB가 꼭 필요함 | `minAvailable: 100%` 대신 `maxUnavailable: 1` 이상으로 eviction 허용 |
+
+* **`karpenter.sh/do-not-disrupt: "true"` 어노테이션:** 학습 파드가 consolidation으로 쫓겨나지 않게 하려고 자주 붙입니다. 이 어노테이션이 Capacity Block 종료 시 drain에도 적용되는지는 [Disruption 문서](https://karpenter.sh/docs/concepts/disruption/)와 테스트로 확인하세요.
+* **안전장치:** NodePool의 `spec.template.spec.terminationGracePeriod`를 설정하면, 그 시간이 지난 뒤에는 PDB나 `do-not-disrupt`가 있어도 Karpenter가 파드를 강제로 지웁니다. EC2 회수 전에 끝나도록 10분 안쪽으로 잡으세요.
+
+> [!NOTE]
+> PDB는 Karpenter NodePool 설정이 아니라 Kubernetes 기본 리소스(`policy/v1`)입니다. 파드가 있는 네임스페이스에 독립된 리소스로 만들고, Karpenter, `kubectl drain`, Cluster Autoscaler, MNG 업그레이드 등 Eviction을 쓰는 모든 주체가 지킵니다. NodePool의 `disruption.budgets`와는 다른 것입니다(2.2절 참고).
 
 ### 1.5 비교 ###
 
@@ -181,6 +219,39 @@ spec:
           operator: In
           values: ["reserved"]          # 예약 용량만 사용
 ```
+
+#### `disruption.budgets` 란 ####
+"이 NodePool에서 Karpenter가 **동시에 몇 개의 노드까지** 내릴 수 있는가"를 정하는 상한입니다. `nodes: "0"`은 동시에 0개, 즉 **하나도 내리지 말라**는 뜻입니다.
+
+| 필드 | 의미 |
+|---|---|
+| `nodes` | 동시에 중단할 수 있는 노드의 최대 수. `"0"`, `"2"` 같은 개수나 `"20%"` 같은 비율. **문자열이라서 따옴표를 붙임** |
+| `reasons` | 적용할 중단 이유: `Empty`(빈 노드), `Underutilized`(저사용 노드), `Drifted`(설정이나 AMI 변경). 생략하면 모든 이유에 적용 |
+| `schedule` + `duration` | 적용 시간대(cron + 기간). 생략하면 항상 적용 |
+
+```yaml
+# 예: 평일 09~19시에는 중단 금지, 그 외 시간에는 20%까지 허용
+budgets:
+  - nodes: "0"
+    schedule: "0 9 * * mon-fri"
+    duration: 10h
+  - nodes: "20%"
+```
+
+* `budgets`를 쓰지 않으면 기본값은 `nodes: "10%"`입니다.
+* budget이 여러 개 걸리면 **가장 엄격한 것**이 적용됩니다.
+* 위 방법 A에서는 `Drifted`가 `reasons`에 없으므로 기본 budget에 따라 교체됩니다. 그래서 AMI 업데이트는 계속 반영됩니다.
+* **자발적 중단에만 적용됩니다.** Spot 중단, Capacity Block 종료, `expireAfter` 만료는 budget으로 막을 수 없습니다. `expireAfter: Never`를 따로 설정하는 이유가 이것입니다.
+
+| | PDB | NodePool `disruption.budgets` |
+|---|---|---|
+| 종류 | Kubernetes 기본 리소스 | Karpenter NodePool 필드 |
+| 대상 | 파드 (라벨로 선택) | 노드 (NodePool 단위) |
+| 설정 위치 | 파드가 있는 네임스페이스 | NodePool 스펙 안 |
+| 지키는 주체 | Eviction을 쓰는 모든 것 | Karpenter만 |
+| 의미 | "노드를 비우는 중에도 이 파드는 쫓아내지 마" | "이 NodePool의 노드를 내리기 시작하지 마" |
+
+Karpenter는 노드를 내릴 때 둘 다 확인합니다. 먼저 NodePool budget이 허용해야 drain을 시작하고, drain 중에는 PDB가 허용해야 파드를 내보냅니다.
 
 ### 2.3 방법 B - consolidateAfter: Never ###
 이 NodePool에서는 Consolidation 자체가 일어나지 않습니다.
