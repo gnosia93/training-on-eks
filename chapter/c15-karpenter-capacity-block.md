@@ -37,7 +37,7 @@ EKS에서 ODCR(On-Demand Capacity Reservation)이나 Capacity Blocks for ML로 �
 * **MNG:** 내부적으로 Auto Scaling Group(ASG)과 Launch Template을 씁니다. 특정 예약을 지정하려면 Launch Template의 `CapacityReservationSpecification`을 직접 구성해야 하고, 예약 용량과 일반 용량을 섞어 쓰려면 노드 그룹을 따로 만들어야 합니다.
 
 ### 1.2 예약 소진 시 Fallback ###
-* **Karpenter:** 예약 슬롯이 모두 차면 같은 NodePool 안에서(또는 weight가 낮은 다른 NodePool로) 온디맨드나 Spot 인스턴스를 바로 띄웁니다. 그래서 Pending 파드가 오래 기다리지 않습니다.
+* **Karpenter:** 예약 수량을 모두 쓰면 같은 NodePool 안에서(또는 weight가 낮은 다른 NodePool로) 온디맨드나 Spot 인스턴스를 바로 띄웁니다. 그래서 Pending 파드가 오래 기다리지 않습니다.
 * **MNG:** 노드 그룹 단위로 인스턴스 타입과 서브넷(AZ)이 고정됩니다. 예약 용량이 다 차면 다른 AZ나 다른 인스턴스 타입으로 넘어가기 어렵습니다.
 * **반대 방향 (온디맨드 → 예약 편입):** v1.16부터 AWS feature gate `ReservedCapacityMigration`(Alpha)을 켜면, 온디맨드 노드가 돌고 있는 상태에서 새 ODCR을 만들었을 때 Karpenter가 그 노드를 **교체 없이** 예약으로 옮깁니다. 파드와 노드는 재시작되지 않습니다.
   * `ReservedCapacity` gate도 켜져 있어야 동작합니다.
@@ -271,7 +271,7 @@ spec:
 > * Karpenter는 **Pending 파드가 생겨야** 노드를 띄웁니다. 위 설정은 "한 번 뜬 노드를 유지"하는 것이고, 파드가 없을 때 노드를 미리 띄워두지는 않습니다.
 
 ### 2.4 방법 C - Static NodePool (replicas) ###
-방법 A, B는 "한 번 뜬 노드를 유지"할 뿐이고, 노드를 띄우려면 Pending 파드가 있어야 합니다. 반면 Static NodePool은 NodePool에 `spec.replicas: N`을 지정해서 **파드가 없어도 N개 노드를 항상 유지**합니다. 이미 요금을 내고 있는 예약 슬롯을 미리 채워두면 학습 잡을 제출하자마자 바로 스케줄링할 수 있습니다.
+방법 A, B는 "한 번 뜬 노드를 유지"할 뿐이고, 노드를 띄우려면 Pending 파드가 있어야 합니다. 반면 Static NodePool은 NodePool에 `spec.replicas: N`을 지정해서 **파드가 없어도 N개 노드를 항상 유지**합니다. 이미 요금을 내고 있는 예약 수량만큼 노드를 미리 띄워두면 학습 잡을 제출하자마자 바로 스케줄링할 수 있습니다.
 
 * **도입:** v1.8 (Alpha, `StaticCapacity` feature gate, 기본값 `false`)
 * **EKS Auto Mode:** feature gate 없이 기본 지원합니다.
@@ -298,7 +298,7 @@ kind: NodePool
 metadata:
   name: odcr-static
 spec:
-  replicas: 4                           # 예약 슬롯 수와 맞춤
+  replicas: 4                           # 예약 수량(TotalInstanceCount)과 맞춤
   limits:
     nodes: 4                            # static NodePool은 limits에 nodes만 허용
   disruption:
@@ -333,6 +333,43 @@ kubectl scale nodepool odcr-static --replicas=2
 kubectl get nodepool odcr-static -o jsonpath='{.status.nodes}'   # 현재 노드 수
 ```
 
+#### replicas / 예약 수량 / GPU 수 ####
+**예약 수량은 인스턴스 대수입니다.** ODCR은 "인스턴스 타입 + AZ + 플랫폼(OS) + 테넌시" 조합으로 **인스턴스 N대**를 띄울 용량을 미리 떼어 두는 것입니다. Capacity Block도 "인스턴스 타입 + AZ + 기간"으로 **인스턴스 N대**를 삽니다. GPU 단위로 예약하는 것이 아닙니다.
+
+* 띄우는 인스턴스가 이 조건과 **모두 같아야** 예약 용량이 쓰입니다. 타입이나 AZ가 다르면 예약에 들어가지 못하고, 일반 온디맨드로 따로 과금되거나 아예 뜨지 않습니다. 예시의 `requirements`에서 인스턴스 타입과 AZ를 예약과 똑같이 고정한 이유가 이것입니다.
+* 전체 수량과 남은 수량은 아래 명령으로 확인합니다. Karpenter는 `AvailableInstanceCount`가 남아 있으면 그 예약으로 인스턴스를 띄웁니다.
+  ```bash
+  aws ec2 describe-capacity-reservations \
+    --query 'CapacityReservations[].{ID:CapacityReservationId,Type:InstanceType,AZ:AvailabilityZone,Total:TotalInstanceCount,Available:AvailableInstanceCount}' \
+    --output table
+  ```
+  ```
+  | ID                   | Type         | AZ         | Total | Available |
+  | cr-0123456789abcdef0 | p5.48xlarge  | us-east-1a |   4   |     1     |   ← 3대 사용 중, 1대분 남음
+  ```
+
+**`replicas`도 노드(EC2 인스턴스) 수입니다.** GPU 수나 파드 수가 아닙니다. GPU 수는 인스턴스 타입에 따라 달라집니다.
+
+```
+GPU 수 = replicas × 인스턴스당 GPU 수
+```
+
+| 인스턴스 타입 | 인스턴스당 GPU | `replicas: 4`일 때 GPU 수 |
+|---|---|---|
+| g6.xlarge | L4 × 1 | 4 |
+| g6.12xlarge | L4 × 4 | 16 |
+| g6e.12xlarge | L40S × 4 | 16 |
+| p4d.24xlarge | A100 × 8 | 32 |
+| p5.48xlarge | H100 × 8 | 32 |
+
+**예시 값의 의미** (`p5.48xlarge` 4대 예약 = H100 32장):
+* `replicas: 4`: 예약 수량(`TotalInstanceCount`)과 맞춥니다.
+  * 예약 수량보다 크게 잡으면 넘치는 노드는 띄울 곳이 없습니다(`requirements`가 `reserved`만 허용). 그래서 NodeClaim이 계속 실패합니다.
+  * 작게 잡으면 남는 예약 용량은 비어 있는 채로 요금만 나갑니다.
+* `limits.nodes: 4`: 이 NodePool의 노드 수 상한입니다. drift나 장애로 교체할 때 새 노드를 먼저 띄우므로, 원래는 `replicas`보다 크게 잡아서 여유를 둡니다. 하지만 예약을 모두 쓰고 있으면 추가 인스턴스가 들어갈 곳이 없어서, 늘려도 의미가 없습니다. 그래서 예약 수량과 같게 둡니다. 교체는 아래의 `TerminateFirstDrift` / `TerminateFirstRepair`로 처리합니다.
+* **`limits`에 `nodes`만 쓸 수 있는 이유:** 일반 NodePool은 cpu, memory, `nvidia.com/gpu` 같은 리소스 총량으로 한도를 겁니다. Static NodePool은 "노드 N대 유지"라는 개수 기반 모델이라 한도도 노드 수로만 겁니다. GPU 총량은 `replicas` × 인스턴스당 GPU로 계산해서 맞춥니다.
+* **인스턴스 타입은 하나만:** `requirements`에 여러 타입을 넣으면 노드마다 타입이 따로 선택됩니다. 그러면 같은 `replicas`여도 전체 GPU 수가 일정하지 않습니다. 예약 용량에 쓸 때는 예약과 같은 타입 하나만 지정하세요.
+
 #### 제약 사항 ####
 * `replicas`는 **한 번 설정하면 제거할 수 없습니다.** static과 dynamic 모드는 서로 바꿀 수 없고, 기존 dynamic NodePool에 `replicas`를 추가할 수도 없습니다. 새 NodePool을 만들어야 합니다.
 * `limits`에는 `nodes`만 쓸 수 있습니다(cpu, memory, GPU 한도는 쓸 수 없음).
@@ -345,7 +382,7 @@ kubectl get nodepool odcr-static -o jsonpath='{.status.nodes}'   # 현재 노드
 Karpenter는 drift나 장애(unhealthy) 노드를 교체할 때 **새 노드를 먼저 띄우고** 나서 기존 노드를 지웁니다. 교체하는 동안에는 기존 노드와 새 노드가 둘 다 `limits.nodes`에 포함됩니다.
 
 * 일반 온디맨드라면 `limits.nodes`를 `replicas`보다 크게 잡아서 여유를 두면 됩니다.
-* 그런데 **예약 슬롯이 모두 차 있으면** 여유를 둬도 새 노드를 띄울 자리가 없어서 교체가 진행되지 않습니다. 위 예시처럼 4대 예약에 `replicas: 4`이면 AMI 업데이트로 drift가 생겨도 교체가 멈춰 있게 됩니다.
+* 그런데 **예약 수량을 모두 쓰고 있으면** 여유를 둬도 새 노드를 띄울 자리가 없어서 교체가 진행되지 않습니다. 위 예시처럼 4대 예약에 `replicas: 4`이면 AMI 업데이트로 drift가 생겨도 교체가 멈춰 있게 됩니다.
 * v1.15부터 `TerminateFirstDrift` / `TerminateFirstRepair` gate(Alpha)를 켜면, 한도에 도달했을 때 **기존 노드를 먼저 지우고** 새 노드를 띄웁니다. 그래서 꽉 찬 예약에서도 교체할 수 있습니다. 교체 중에는 그 노드의 용량이 잠시 줄어들기 때문에, 학습 잡이 돌고 있지 않을 때 진행하는 것이 안전합니다.
 * 만료(`expireAfter`)된 노드는 교체 노드를 미리 띄우지 않고 바로 종료한 뒤 `replicas`만큼 다시 채웁니다. 예약 노드는 `expireAfter: Never`로 두는 것을 권장합니다.
 * Capacity Block은 종료 시각이 되면 EC2가 회수하므로 static NodePool이라도 노드가 사라집니다. 블록이 끝난 뒤 Karpenter가 `replicas`를 다시 채우려고 시도할 때 남은 예약이 없으면 노드를 띄우지 못합니다. 블록이 끝나면 `replicas`를 0으로 줄이거나 NodePool을 삭제하세요.
