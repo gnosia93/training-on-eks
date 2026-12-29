@@ -22,12 +22,21 @@
 
 두 방식 모두 **"특정 인스턴스 타입을 특정 AZ에 N대 띄울 수 있는 용량"**을 미리 확보합니다. GPU 장 수가 아니라 **인스턴스 대수(instance count)** 단위로 예약합니다.
 
-| | On-Demand Capacity Reservation (ODCR) | Capacity Blocks for ML |
-|---|---|---|
-| 예약 조건 | 인스턴스 타입 + AZ + 플랫폼 + 테넌시 + 수량 | 인스턴스 타입 + AZ + 기간 + 수량 |
-| 기간 | 종료일 없이 유지하거나 종료일 지정 | 정해진 시작 / 종료 시각 |
-| 종료 후 | 인스턴스는 일반 온디맨드로 계속 실행 | EC2가 인스턴스를 terminate |
-| 인스턴스 매칭 | open 또는 targeted | targeted만 (예약 ID 지정 필요) |
+| | ODCR (즉시 시작) | Future-dated ODCR | Capacity Blocks for ML |
+|---|---|---|---|
+| 대상 인스턴스 | 대부분의 인스턴스 타입 | C, G, I, M, R, T, U, X 패밀리 | P 계열(p4d, p5 등), Trainium 같은 ML 학습용 가속기 |
+| 예약 방식 | 요청 즉시 생성 (용량과 On-Demand 할당량이 있으면 바로 `active`) | 시작일과 수량을 요청 → AWS **assessment(심사)** 후 결정 | 구매 가능한 offering을 조회해서 바로 구매 |
+| 요청 시점 | 지금 | 시작 5~120일 전 (8주 이상 전 권장) | 최대 약 8주 전 |
+| 최소 규모 / 기간 | 1대, 기간 제한 없음 | 최소 32 vCPU, 최소 약정 기간 14일(C, G, I, M, R, T) / 12주(U, X) | 1대부터, 1~14일 또는 7일 단위로 최대 182일 |
+| 결제 | 온디맨드 요금. 쓰든 안 쓰든 예약 수량만큼 과금 | ODCR과 같음 | 구매 시 전액 선결제, 취소 불가 |
+| 예약 조건 | 인스턴스 타입 + AZ + 플랫폼 + 테넌시 + 수량 | ODCR과 같음 | 인스턴스 타입 + AZ + 기간 + 수량 |
+| 종료 후 | 인스턴스는 일반 온디맨드로 계속 실행 | ODCR과 같음 | EC2가 종료 30분 전부터 인스턴스를 terminate |
+| 인스턴스 매칭 | open 또는 targeted | ODCR과 같음 | targeted만 (예약 ID 지정 필요) |
+| Karpenter 라벨 (`capacity-reservation-type`) | `default` | `default` | `capacity-block` |
+
+* **Future-dated ODCR**은 일반 ODCR을 미래 날짜부터 시작하게 예약하는 것입니다. 시작한 뒤에는 일반 ODCR과 똑같이 동작합니다.
+* **p5, p4d 같은 학습용 대형 GPU는 future-dated ODCR 대상 패밀리에 들어 있지 않습니다.** 그래서 이런 GPU를 미래 날짜로 확보하려면 사실상 Capacity Block을 써야 합니다.
+* 반대로 G 계열(g5, g6, g6e 등)은 Capacity Block 대상이 아니고 ODCR로 예약합니다.
 
 예약의 전체 수량과 남은 수량은 `TotalInstanceCount`, `AvailableInstanceCount`로 확인합니다.
 
@@ -246,6 +255,8 @@ v1.16에서 추가된 `ReservedCapacityMigration` gate(Alpha)를 켜면 반대 �
 
 ## 참고 자료 ##
 * [Karpenter - Utilizing On-Demand Capacity Reservations and Capacity Blocks](https://karpenter.sh/docs/tasks/odcrs/)
+* [Amazon EC2 - Create a Capacity Reservation (즉시 / future-dated)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-create.html)
+* [Amazon EC2 - Capacity Blocks for ML](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html)
 * [Karpenter - NodePools](https://karpenter.sh/docs/concepts/nodepools/)
 * [Karpenter - Disruption](https://karpenter.sh/docs/concepts/disruption/)
 * [Karpenter - Settings (Feature Gates)](https://karpenter.sh/docs/reference/settings/)
